@@ -78,6 +78,7 @@ from arctic_platform.integrations.harbor.hub import RewardNameError
 from arctic_platform.integrations.harbor.hub import dataset_tasks
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import save_rollout
+from arctic_platform.integrations.harbor.report import last_eval
 from arctic_platform.integrations.harbor.report import run_status
 from arctic_platform.integrations.harness.episodes import sequence_from_chain
 from arctic_platform.integrations.harness.episodes import split_chains
@@ -89,6 +90,8 @@ from arctic_platform.integrations.harness.tool_parser import find_tool_format
 logger = logging.getLogger(__name__)
 
 Task = tuple[str, str]
+# Each dataset's ``train`` and ``eval`` tasks.
+Split = dict[str, dict[str, list[Task]]]
 GradedGroup = list[tuple[HubRollout, Grade]]
 
 # Cortex returns about 18 bytes per token of a step's batch and refuses a response over 128 MiB, but only after
@@ -130,12 +133,15 @@ class HubTrainingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Held-out evaluation: num_eval_tasks of the dataset's tasks, or every task of eval_dataset.
+    # Held-out evaluation: num_eval_tasks of each dataset's tasks, or every task of eval_dataset.
     num_eval_tasks: int = Field(0, ge=0)
     eval_dataset: str | None = None
     # Tasks left out of training and evaluation, by name. The held-out tasks are drawn before these are removed, so
     # the rest of the held-out set stays the same.
     exclude_tasks: list[str] = []
+    # Train only on the tasks the run in this directory solved some of the times it tried, but not all. A task the
+    # model always or never solves gives GRPO nothing to learn from.
+    screened_by: str | None = None
 
     # The Hub agent, and the Hub organization billed (default: your personal workspace).
     harbor_agent: str = "pi"
@@ -237,7 +243,7 @@ def _describe(error: dict) -> str:
 
 def default_run_dir(dataset: str) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return Path.home() / "harbor-hub-runs" / f"{dataset.replace('/', '-').replace('@', '-')}-{stamp}"
+    return Path.home() / "harbor-hub-runs" / f"{re.sub('[/@,]', '-', dataset)}-{stamp}"
 
 
 def split_tasks(tasks: list[Task], num_eval_tasks: int) -> tuple[list[Task], list[Task]]:
@@ -254,11 +260,44 @@ def split_tasks(tasks: list[Task], num_eval_tasks: int) -> tuple[list[Task], lis
 
 def without(tasks: list[Task], excluded: list[str]) -> list[Task]:
     """``tasks`` but those named in ``excluded``, by ``org/name`` or ``name``."""
-    names = {name for name, _ in tasks} | {name.rsplit("/", 1)[-1] for name, _ in tasks}
-    if unknown := sorted(set(excluded) - names):
-        raise ValueError(f"exclude_tasks names tasks the dataset doesn't have: {', '.join(unknown)}")
     drop = set(excluded)
     return [(name, ref) for name, ref in tasks if name not in drop and name.rsplit("/", 1)[-1] not in drop]
+
+
+def solved_sometimes(tasks: list[Task], run_dir: str) -> list[Task]:
+    """``tasks`` the latest evaluation of the run in ``run_dir`` solved at least once and failed at least once."""
+    try:
+        _, rewards = last_eval(Path(run_dir).expanduser())
+    except ValueError as exc:
+        raise ValueError(f"screened_by: {exc}") from None
+    sometimes = {name for name, scores in rewards.items() if 0 < sum(s >= 1.0 for s in scores) < len(scores)}
+    kept = [task for task in tasks if task[0] in sometimes]
+    if not kept:
+        raise ValueError(f"screened_by: {run_dir} solved none of these {len(tasks)} tasks only some of the time")
+    return kept
+
+
+def dataset_split(dataset: str, config: HubTrainingConfig) -> Split:
+    """The ``train`` and ``eval`` tasks of each dataset in ``dataset``, a comma-separated list. A task that several
+    datasets list belongs to the first."""
+    split, seen = {}, set()
+    for name in dataset.split(","):
+        tasks = [task for task in asyncio.run(dataset_tasks(name.strip())) if task[0] not in seen]
+        seen |= {task for task, _ in tasks}
+        # A run that only evaluates needs no tasks left to train on.
+        held_out = min(config.num_eval_tasks, len(tasks) - 1) if config.max_steps == 0 else config.num_eval_tasks
+        train_tasks, eval_tasks = split_tasks(tasks, held_out) if tasks else ([], [])
+        split[name.strip()] = dict(train=train_tasks, eval=eval_tasks)
+    if config.eval_dataset:
+        split.setdefault(config.eval_dataset, dict(train=[], eval=[]))
+        split[config.eval_dataset]["eval"] = asyncio.run(dataset_tasks(config.eval_dataset))
+    listed = {name for part in split.values() for tasks in part.values() for name, _ in tasks}
+    if unknown := sorted(set(config.exclude_tasks) - listed - {name.rsplit("/", 1)[-1] for name in listed}):
+        raise ValueError(f"exclude_tasks names tasks the dataset doesn't have: {', '.join(unknown)}")
+    return {
+        name: {part: without(tasks, config.exclude_tasks) for part, tasks in parts.items()}
+        for name, parts in split.items()
+    }
 
 
 def batches(tasks: list[Task], size: int, seed: int) -> Iterator[list[Task]]:
@@ -729,6 +768,7 @@ class Plan:
 
     dataset: str
     settings: HubSettings
+    split: Split
     train_tasks: list[Task]
     eval_tasks: list[Task]
     hub: str
@@ -747,10 +787,11 @@ class Plan:
         )
 
 
-def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan:
+def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig, split: Split | None = None) -> Plan:
     """Check the model's chat format, the dataset, the Hub agent and secrets, and the Cortex connection.
 
-    Raises ValueError if any fails.
+    ``split`` is the tasks of a run being resumed, whose dataset may have changed since. Raises ValueError if any
+    check fails.
     """
     tokenizer = load_tokenizer(config.model_name)
     try:
@@ -767,17 +808,18 @@ def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan
         context_window=config.max_seq_len,
     )
     try:
-        tasks = asyncio.run(dataset_tasks(dataset))
-        if config.eval_dataset:
-            train_tasks, eval_tasks = tasks, asyncio.run(dataset_tasks(config.eval_dataset))
-        else:
-            train_tasks, eval_tasks = split_tasks(tasks, config.num_eval_tasks)
-        train_tasks, eval_tasks = without(train_tasks, config.exclude_tasks), without(eval_tasks, config.exclude_tasks)
+        split = split or dataset_split(dataset, config)
+        train_tasks = [task for part in split.values() for task in part["train"]]
+        eval_tasks = [task for part in split.values() for task in part["eval"]]
+        if config.max_steps == 0:
+            train_tasks = []
+        elif config.screened_by:
+            train_tasks = solved_sometimes(train_tasks, config.screened_by)
         hub = asyncio.run(preflight(settings, train_tasks + eval_tasks, config.group_size))
     except HubError as exc:
         raise ValueError(str(exc)) from None
     cortex = check_cortex(backend, config)
-    return Plan(dataset, settings, train_tasks, eval_tasks, hub, cortex, tokenizer, tool_format)
+    return Plan(dataset, settings, split, train_tasks, eval_tasks, hub, cortex, tokenizer, tool_format)
 
 
 def run(
@@ -791,6 +833,8 @@ def run(
     job: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Train on ``dataset``, or with ``check`` only plan the run; return a summary.
+
+    ``dataset`` may name several datasets, separated by commas, to train on all of their tasks.
 
     ``resume`` continues the run in ``run_dir`` from its last checkpoint, with
     the optimizer state, or starts it if it has none.
@@ -810,14 +854,16 @@ def run(
         backend = backend.model_copy(update={"job_comment": f"harbor hub {dataset} {config.model_name}"})
     if backend.idle_timeout_seconds is None:
         backend = backend.model_copy(update={"idle_timeout_seconds": config.idle_timeout_minutes * 60})
-    progress = Progress()
+    progress, split = Progress(), None
     if resume:
         if run_dir is None:
             raise ValueError("resume: name the directory of the run to continue")
         progress = saved_progress(run_dir.expanduser(), dataset, config)
+        if progress.checkpoint is not None:
+            split = json.loads((run_dir.expanduser() / "tasks.json").read_text(encoding="utf-8"))
     elif run_dir is not None and (run_dir.expanduser() / "config.json").exists():
         raise ValueError(f"{run_dir} already holds a run; resume it, or choose another directory")
-    the_plan = plan(dataset, config, backend)
+    the_plan = plan(dataset, config, backend, split)
     if check:
         return the_plan.summary(config)
 
@@ -834,6 +880,7 @@ def run(
         (run_dir / "config.json").write_text(
             json.dumps(dict(dataset=dataset, **config.model_dump(mode="json")), indent=2), encoding="utf-8"
         )
+        (run_dir / "tasks.json").write_text(json.dumps(the_plan.split), encoding="utf-8")
         (run_dir / "pid").write_text(str(os.getpid()), encoding="utf-8")
         logger.info(the_plan.hub)
         logger.info(the_plan.cortex)

@@ -272,8 +272,57 @@ def test_excluded_tasks_leave_the_rest_of_the_held_out_set_alone():
     # By org/name or by name alone.
     assert train.without(eval_tasks, [dropped]) == eval_tasks[1:]
     assert train.without(eval_tasks, [dropped.split("/")[1]]) == eval_tasks[1:]
+
+
+@pytest.fixture
+def datasets(monkeypatch):
+    listed = {
+        "org/a": [(f"org/a{i}", "") for i in range(10)],
+        "org/b": [("org/a0", "")] + [(f"org/b{i}", "") for i in range(4)],
+    }
+
+    async def dataset_tasks(name):
+        return listed[name]
+
+    monkeypatch.setattr(train, "dataset_tasks", dataset_tasks)
+    return listed
+
+
+def _names(tasks):
+    return {name for name, _ in tasks}
+
+
+def test_several_datasets_hold_out_tasks_of_each_and_share_none(datasets):
+    split = train.dataset_split("org/a,org/b", train.HubTrainingConfig(num_eval_tasks=2))
+    assert [(len(part["train"]), len(part["eval"])) for part in split.values()] == [(8, 2), (2, 2)]
+    everything = [name for part in split.values() for tasks in part.values() for name, _ in tasks]
+    assert len(everything) == len(set(everything)) == 14
+    # Each dataset holds out what it would alone.
+    alone = train.dataset_split("org/a", train.HubTrainingConfig(num_eval_tasks=2))
+    assert split["org/a"] == alone["org/a"]
+
+
+def test_a_task_is_excluded_from_whichever_part_has_it(datasets):
+    config = train.HubTrainingConfig(num_eval_tasks=2, exclude_tasks=["org/a3", "a5"])
+    part = train.dataset_split("org/a", config)["org/a"]
+    assert not {"org/a3", "org/a5"} & (_names(part["train"]) | _names(part["eval"]))
     with pytest.raises(ValueError, match="doesn't have: org/nope"):
-        train.without(tasks, ["org/nope"])
+        train.dataset_split("org/a", train.HubTrainingConfig(exclude_tasks=["org/nope"]))
+
+
+def test_a_screened_run_trains_on_the_tasks_solved_only_sometimes(tmp_path, datasets):
+    scores = {"org/a0": [0.0, 1.0], "org/a1": [1.0, 1.0], "org/a2": [0.0, 0.0], "org/a3": [0.0, 1.0, 0.5]}
+    group = [[_graded(score, [])[0] for score in task_scores] for task_scores in scores.values()]
+    for index, (task, rollouts) in enumerate(zip(scores, group)):
+        for repetition, rollout in enumerate(rollouts):
+            stem = f"{task.split('/')[1]}_{index}_{repetition}"
+            train.save_rollout(tmp_path / "trajectories/step_0/eval", stem, task, rollout, Grade(rollout.reward, {}))
+    kept = train.solved_sometimes(datasets["org/a"], str(tmp_path))
+    assert _names(kept) == {"org/a0", "org/a3"}
+    with pytest.raises(ValueError, match="only some of the time"):
+        train.solved_sometimes(datasets["org/b"][1:], str(tmp_path))
+    with pytest.raises(ValueError, match="screened_by: .*no graded evaluation"):
+        train.solved_sometimes(datasets["org/a"], str(tmp_path / "nope"))
 
 
 def test_a_run_directory_starts_the_next_run_from_its_last_checkpoint(tmp_path):
@@ -345,7 +394,7 @@ def test_a_catalog_job_starting_from_a_checkpoint_starts_with_a_fresh_optimizer(
 
 def test_the_cortex_job_outlasts_a_hub_queue_unless_the_connection_says_otherwise(monkeypatch):
     planned = []
-    monkeypatch.setattr(train, "plan", lambda dataset, config, backend: planned.append(backend) or _Plan())
+    monkeypatch.setattr(train, "plan", lambda dataset, config, backend, split: planned.append(backend) or _Plan())
     config = train.HubTrainingConfig(idle_timeout_minutes=90)
     train.run("org/data", config, CortexConfig(base_url="http://localhost:1"), check=True)
     train.run("org/data", config, CortexConfig(base_url="http://localhost:1", idle_timeout_seconds=600), check=True)
