@@ -1,4 +1,4 @@
-"""Ray actor that serves text-to-image and video through an in-process vLLM-Omni engine.
+"""Ray actor that serves text-to-image, video and speech through an in-process vLLM-Omni engine.
 
 A job selects it with ``ModelConfig.engine == "vllm_omni"``; ``ReplicaPool``
 makes it in place of :class:`InferenceWorker`, with ``ModelConfig.replica_gpus``
@@ -33,6 +33,17 @@ as a PIL image and the video as its decoded frames. The engine's frames come
 back as one H.264 MP4 (``media`` item ``{"type": "video", "format": "mp4"}``)
 with the settings the engine was given and, when conditioned, the sha256 of the
 conditioning bytes.
+
+A speech request (a text-to-speech model such as Qwen3-TTS) is one text prompt,
+the words to speak, and ``sampling_params`` with ``output_modality: "audio"``
+plus any of ``voice`` (a speaker the checkpoint names, such as a fine-tuned
+custom voice), ``language``, ``instructions``, ``task_type``, ``max_new_tokens``
+and ``seed``. It goes through vLLM-Omni's own speech serving
+(``OmniOpenAIServingSpeech.create_speech``) on this engine, which lays out the
+model's prompt, sets its token budget and assembles its audio, so a request reads
+as it would on vLLM-Omni's ``/v1/audio/speech``; the result carries the speech as
+WAV bytes (``media`` item ``{"type": "audio", "format": "wav"}``) and, in
+``settings``, the voice, language, seed and sample rate.
 
 A request whose size (pixels per frame), step count or frame count is over the
 job's ``OmniGenerationLimits`` is refused before the engine is called. Each is
@@ -77,6 +88,13 @@ IMAGE_REQUEST_KEYS = frozenset({"output_modality", "size", "num_inference_steps"
 # built from them. Engine kwargs outside these (extra_engine_kwargs) pass through.
 _MODEL_CONFIG_FIELDS = frozenset(ModelConfig.model_fields) | {"text_config_overrides"}
 _SEED_LIMIT = 2**31 - 1
+
+AUDIO_OUTPUT_MODALITY = "audio"
+# The request keys a speech request may carry, each a field of vLLM-Omni's OpenAICreateSpeechRequest.
+AUDIO_REQUEST_KEYS = frozenset(
+    {"output_modality", "voice", "language", "instructions", "task_type", "max_new_tokens", "seed"}
+)
+_AUDIO_STRING_KEYS = ("voice", "language", "instructions", "task_type")
 
 VIDEO_OUTPUT_MODALITY = "video"
 # The request keys a video request may carry.
@@ -170,13 +188,14 @@ def _validate_request(prompt: Any, sampling_params: Any) -> dict[str, Any]:
     """The image request's settings, or ``ValueError`` before anything reaches the engine."""
     if not isinstance(sampling_params, dict):
         raise ValueError(
-            "vLLM-Omni worker serves image and video requests only: "
-            "sampling_params must set output_modality='image' or 'video'"
+            "vLLM-Omni worker serves image, video and speech requests only: "
+            "sampling_params must set output_modality='image', 'video' or 'audio'"
         )
     modality = sampling_params.get("output_modality")
     if modality != IMAGE_OUTPUT_MODALITY:
         raise ValueError(
-            f"vLLM-Omni worker serves image and video output only: output_modality must be 'image' or 'video', "
+            f"vLLM-Omni worker serves image, video and speech output only: output_modality must be 'image', 'video' "
+            f"or 'audio', "
             f"got {modality!r}"
         )
     unknown = sorted(set(sampling_params) - IMAGE_REQUEST_KEYS)
@@ -203,6 +222,46 @@ def _validate_request(prompt: Any, sampling_params: Any) -> dict[str, Any]:
             raise ValueError(f"seed must be an integer, got {seed!r}")
         request["seed"] = seed
     return request
+
+
+def _validate_audio_request(prompt: Any, sampling_params: dict[str, Any]) -> dict[str, Any]:
+    """The speech request's ``OpenAICreateSpeechRequest`` fields, or ``ValueError`` before anything reaches the engine."""
+    unknown = sorted(set(sampling_params) - AUDIO_REQUEST_KEYS)
+    if unknown:
+        raise ValueError(f"unknown sampling_params for a speech request: {unknown}")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError(f"a speech request takes a non-empty text prompt, got {type(prompt).__name__}")
+    request: dict[str, Any] = {"input": prompt}
+    for key in _AUDIO_STRING_KEYS:
+        value = sampling_params.get(key)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{key} must be a non-empty string, got {value!r}")
+            request[key] = value
+    max_new_tokens = sampling_params.get("max_new_tokens")
+    if max_new_tokens is not None:
+        if not _is_int(max_new_tokens) or max_new_tokens < 1:
+            raise ValueError(f"max_new_tokens must be a positive integer, got {max_new_tokens!r}")
+        request["max_new_tokens"] = max_new_tokens
+    seed = sampling_params.get("seed")
+    if seed is not None:
+        if not _is_int(seed):
+            raise ValueError(f"seed must be an integer, got {seed!r}")
+        request["seed"] = seed
+    return request
+
+
+def wav_sample_rate(data: bytes) -> int:
+    """The sample rate in a WAV file's ``fmt `` chunk; ``ValueError`` when *data* is not a WAV file."""
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("vLLM-Omni returned speech that is not a WAV file")
+    offset = 12
+    while offset + 8 <= len(data):
+        kind, size = data[offset : offset + 4], struct.unpack("<I", data[offset + 4 : offset + 8])[0]
+        if kind == b"fmt " and size >= 8 and offset + 16 <= len(data):
+            return struct.unpack("<I", data[offset + 12 : offset + 16])[0]
+        offset += 8 + size + (size & 1)
+    raise ValueError("vLLM-Omni returned a WAV file without a fmt chunk")
 
 
 def _png_chunk(kind: bytes, data: bytes) -> bytes:
@@ -613,7 +672,7 @@ def _release_after_decode(done: Any, slots: asyncio.Semaphore) -> None:
 
 
 class OmniInferenceWorker:
-    """Ray actor that hosts an in-process vLLM-Omni engine for text-to-image and video."""
+    """Ray actor that hosts an in-process vLLM-Omni engine for text-to-image, video and speech."""
 
     def __init__(self) -> None:
         self.engine: Any = None
@@ -627,6 +686,7 @@ class OmniInferenceWorker:
         self._edge = False
         self._media_slots: asyncio.Semaphore | None = None
         self._media_slots_loop: Any = None
+        self._speech: Any = None
 
     async def initialize(
         self,
@@ -881,9 +941,58 @@ class OmniInferenceWorker:
             "settings": settings,
         }
 
+    def _speech_server(self) -> Any:
+        """vLLM-Omni's speech serving on this engine, built on the first speech request."""
+        if self._speech is None:
+            from vllm.entrypoints.openai.models.protocol import BaseModelPath
+            from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+            from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
+
+            models = OpenAIServingModels(
+                engine_client=self.engine,
+                base_model_paths=[BaseModelPath(name=self._model, model_path=self._model)],
+                lora_modules=None,
+            )
+            self._speech = OmniOpenAIServingSpeech(self.engine, models, request_logger=None, model_name=self._model)
+        return self._speech
+
+    async def _generate_audio(self, prompt: Any, sampling_params: dict[str, Any]) -> dict[str, Any]:
+        request = _validate_audio_request(prompt, sampling_params)
+        if self.engine is None or self.state != WorkerLifecycleState.READY:
+            raise RuntimeError(f"OmniInferenceWorker is not ready (state {self.state.value})")
+        from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+
+        server = self._speech_server()
+        speech = OpenAICreateSpeechRequest(response_format="wav", **request)
+        self._waiting += 1
+        try:
+            response = await server.create_speech(speech)
+        finally:
+            self._waiting -= 1
+        data = getattr(response, "body", None)
+        if not isinstance(data, (bytes, bytearray)) or getattr(response, "status_code", 200) >= 400:
+            error = getattr(response, "error", None)
+            message = getattr(error, "message", None) or (bytes(data).decode("utf-8", "replace") if data else str(response))
+            raise ValueError(f"vLLM-Omni refused the speech request: {message}")
+        data = bytes(data)
+        return {
+            "text": "",
+            "token_ids": [],
+            "finish_reason": "stop",
+            "media": [{"type": "audio", "format": "wav", "data": data}],
+            "settings": {
+                "voice": speech.voice,
+                "language": speech.language,
+                "seed": speech.seed,
+                "sample_rate": wav_sample_rate(data),
+            },
+        }
+
     async def generate(self, prompt: Any, sampling_params: dict[str, Any]) -> dict[str, Any]:
         if isinstance(sampling_params, dict) and sampling_params.get("output_modality") == VIDEO_OUTPUT_MODALITY:
             return await self._generate_video(prompt, sampling_params)
+        if isinstance(sampling_params, dict) and sampling_params.get("output_modality") == AUDIO_OUTPUT_MODALITY:
+            return await self._generate_audio(prompt, sampling_params)
         request = _validate_request(prompt, sampling_params)
         if self.engine is None or self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"OmniInferenceWorker is not ready (state {self.state.value})")

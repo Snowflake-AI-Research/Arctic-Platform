@@ -1,6 +1,6 @@
-"""Text-to-image and video through vLLM-Omni: ``ModelConfig.engine`` picks ``OmniInferenceWorker``, which builds
-one engine and returns the engine's image as PNG bytes, or its video as an H.264 MP4, with the settings the engine
-was given.
+"""Text-to-image, video and speech through vLLM-Omni: ``ModelConfig.engine`` picks ``OmniInferenceWorker``, which builds
+one engine and returns the engine's image as PNG bytes, its video as an H.264 MP4, or its speech as WAV, with the settings
+the engine was given.
 
 vLLM-Omni's engine is replaced by a small fake of its public API (``vllm_omni.AsyncOmni``: the constructor,
 ``default_sampling_params_list``, ``generate``, ``get_tokenizer``, ``check_health``, ``shutdown``).
@@ -656,7 +656,7 @@ def test_malformed_size_is_refused_before_the_engine(fake_omni, size):
 @pytest.mark.parametrize("params", [
     {"max_tokens": 16},
     {},
-    {"output_modality": "audio"},
+    {"output_modality": "text"},
     {"output_modality": "image", "temperature": 0.5},
 ])
 def test_non_image_requests_are_refused_before_the_engine(fake_omni, params):
@@ -1661,3 +1661,112 @@ def test_a_media_prompt_with_no_tokenizer_to_decode_it_is_refused_with_why(fake_
     with pytest.raises(RuntimeError, match="has no text_tokenizer folder, and the vLLM-Omni engine has no tokenizer"):
         _run(worker.generate(_wide_image_prompt(engine), _conditioned_request()))
     assert engine.calls == []
+
+
+# ---------------------------------------------------------------- speech
+
+
+def _wav(sample_rate: int, samples: int = 8) -> bytes:
+    """A 16-bit mono WAV file of *samples* silent frames."""
+    data = b"\x00\x00" * samples
+    fmt = struct.pack("<HHIIHH", 1, 1, sample_rate, sample_rate * 2, 2, 16)
+    body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(data)) + data
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+class FakeSpeechRequest:
+    """``OpenAICreateSpeechRequest``: the fields the worker sets, unset ones ``None``."""
+
+    def __init__(self, **fields):
+        self.fields = fields
+        for key in ("input", "voice", "language", "instructions", "task_type", "max_new_tokens", "seed"):
+            setattr(self, key, fields.get(key))
+
+
+class FakeSpeechServer:
+    """``OmniOpenAIServingSpeech``: ``create_speech`` answers with a WAV ``Response``, or a queued error response."""
+
+    instances: list[FakeSpeechServer] = []
+
+    def __init__(self, engine_client, models, *, request_logger=None, model_name=None):
+        self.engine_client, self.models, self.model_name = engine_client, models, model_name
+        self.requests: list[FakeSpeechRequest] = []
+        self.error: str | None = None
+        FakeSpeechServer.instances.append(self)
+
+    async def create_speech(self, request, raw_request=None):
+        self.requests.append(request)
+        if self.error is not None:
+            return SimpleNamespace(error=SimpleNamespace(message=self.error))
+        return SimpleNamespace(body=_wav(24000), status_code=200)
+
+
+@pytest.fixture
+def fake_speech(fake_omni, monkeypatch):
+    FakeSpeechServer.instances = []
+    modules = {
+        "vllm_omni.entrypoints.openai.protocol.audio": {"OpenAICreateSpeechRequest": FakeSpeechRequest},
+        "vllm_omni.entrypoints.openai.serving_speech": {"OmniOpenAIServingSpeech": FakeSpeechServer},
+        "vllm.entrypoints.openai.models.protocol": {"BaseModelPath": lambda **kw: SimpleNamespace(**kw)},
+        "vllm.entrypoints.openai.models.serving": {"OpenAIServingModels": lambda **kw: SimpleNamespace(**kw)},
+    }
+    for name, attributes in modules.items():
+        module = types.ModuleType(name)
+        for key, value in attributes.items():
+            setattr(module, key, value)
+        monkeypatch.setitem(sys.modules, name, module)
+    return FakeSpeechServer
+
+
+def test_a_speech_request_is_spoken_by_vllm_omnis_speech_serving_and_returned_as_wav(fake_speech):
+    worker = _ready_worker(model="org/qwen3-tts-voice")
+    sampling = {"output_modality": "audio", "voice": "vctk_p280", "language": "English", "seed": 7}
+
+    result = _run(worker.generate("Please call Stella.", sampling))
+    _run(worker.generate("Ask her to bring these things.", sampling))
+
+    assert result["media"] == [{"type": "audio", "format": "wav", "data": _wav(24000)}]
+    assert result["settings"] == {"voice": "vctk_p280", "language": "English", "seed": 7, "sample_rate": 24000}
+    # One speech server, on this replica's engine and model, takes every request.
+    (server,) = fake_speech.instances
+    assert server.engine_client is FakeAsyncOmni.instances[0]
+    assert server.model_name == "org/qwen3-tts-voice"
+    assert server.models.base_model_paths[0].model_path == "org/qwen3-tts-voice"
+    assert server.requests[0].fields == {
+        "response_format": "wav", "input": "Please call Stella.", "voice": "vctk_p280", "language": "English", "seed": 7,
+    }
+    assert worker.num_waiting_reqs() == 0
+
+
+@pytest.mark.parametrize(
+    "prompt, sampling, match",
+    [
+        ("hi", {"output_modality": "audio", "size": "64x64"}, r"unknown sampling_params for a speech request: \['size'\]"),
+        ("  ", {"output_modality": "audio"}, "a speech request takes a non-empty text prompt"),
+        ({"prompt_token_ids": [1]}, {"output_modality": "audio"}, "a speech request takes a non-empty text prompt"),
+        ("hi", {"output_modality": "audio", "voice": ""}, "voice must be a non-empty string"),
+        ("hi", {"output_modality": "audio", "max_new_tokens": 0}, "max_new_tokens must be a positive integer"),
+        ("hi", {"output_modality": "audio", "seed": True}, "seed must be an integer"),
+    ],
+)
+def test_a_malformed_speech_request_is_refused_before_the_engine(fake_speech, prompt, sampling, match):
+    worker = _ready_worker()
+    with pytest.raises(ValueError, match=match):
+        _run(worker.generate(prompt, sampling))
+    assert fake_speech.instances == []
+
+
+def test_a_speech_request_vllm_omni_refuses_is_refused_with_its_reason(fake_speech):
+    worker = _ready_worker()
+    _run(worker.generate("hi", {"output_modality": "audio"}))
+    fake_speech.instances[0].error = "Invalid speaker 'nobody'. Supported: vctk_p280"
+    with pytest.raises(ValueError, match="vLLM-Omni refused the speech request: Invalid speaker 'nobody'"):
+        _run(worker.generate("hi", {"output_modality": "audio", "voice": "nobody"}))
+    assert worker.num_waiting_reqs() == 0
+
+
+def test_the_sample_rate_is_read_from_the_wav_header():
+    assert omni_worker.wav_sample_rate(_wav(24000)) == 24000
+    assert omni_worker.wav_sample_rate(_wav(8000)) == 8000
+    with pytest.raises(ValueError, match="not a WAV file"):
+        omni_worker.wav_sample_rate(b"ID3" + b"\x00" * 20)
