@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 
 import pytest
 import torch
@@ -244,6 +245,23 @@ def test_the_text_encoder_is_not_part_of_the_model(checkpoints, kind):
         model, [example], sigmas=torch.tensor([0.5]), noise=[torch.randn_like(example["latents"])]
     )
     assert torch.isfinite(step["loss"]) and step["velocity"][0].dtype == torch.bfloat16
+
+
+def test_the_text_encoder_loads_without_hub_kernels(checkpoints, monkeypatch):
+    from transformers import UMT5EncoderModel
+
+    monkeypatch.setenv("USE_HUB_KERNELS", "")  # so that monkeypatch restores what the loader sets
+    monkeypatch.delenv("USE_HUB_KERNELS")
+    seen = []
+    load = UMT5EncoderModel.from_pretrained
+
+    def record(*args, **kwargs):
+        seen.append(os.environ.get("USE_HUB_KERNELS"))
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(UMT5EncoderModel, "from_pretrained", record)
+    build(checkpoints["wan"])
+    assert seen == ["NO"]
 
 
 def test_pack_latents_is_the_pipelines():

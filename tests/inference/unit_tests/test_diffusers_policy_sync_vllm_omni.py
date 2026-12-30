@@ -58,17 +58,16 @@ def parallel_state(tmp_path_factory):
     from vllm_omni.platforms import current_omni_platform
     from vllm.config import DeviceConfig
     from vllm.config import VllmConfig
+    from vllm.lora import lora_model
 
     patch = pytest.MonkeyPatch()
-    if not torch.cuda.is_available():
-        # vLLM-Omni 0.34 has no CPU platform: name its PyTorch attention, which runs anywhere.
-        sdpa = "vllm_omni.diffusion.attention.backends.sdpa.SDPABackend"
-        patch.setattr(
-            type(current_omni_platform), "get_diffusion_attn_backend_cls", classmethod(lambda cls, *a, **k: sdpa)
-        )
-        # Its CUDA path is PyTorch's scaled_dot_product_attention.
-        patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_cuda)
-    od_config = OmniDiffusionConfig(model="tiny", dtype=torch.float32)
+    # The models here are on the CPU, whatever the host has: name vLLM-Omni's PyTorch attention, and send its CUDA
+    # path through PyTorch's scaled_dot_product_attention.
+    sdpa = "vllm_omni.diffusion.attention.backends.sdpa.SDPABackend"
+    patch.setattr(type(current_omni_platform), "get_diffusion_attn_backend_cls", classmethod(lambda cls, *a, **k: sdpa))
+    patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_cuda)
+    patch.setattr(lora_model, "PIN_MEMORY", False)  # pinning initializes CUDA
+    od_config = OmniDiffusionConfig(model=str(tmp_path_factory.mktemp("model")), dtype=torch.float32)
     vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     with set_forward_context(vllm_config=vllm_config, omni_diffusion_config=od_config):
         if not dist.is_initialized():
@@ -107,6 +106,8 @@ def _served(kind, trained, od_config):
     for module in transformer.modules():
         if getattr(module, "quant_method", None) is not None:
             module.quant_method.process_weights_after_loading(module)
+        if getattr(module, "apply_rotary_emb_vllm_flash_attn", None) is not None:
+            module.apply_rotary_emb_vllm_flash_attn = None  # its CUDA kernel; without it, PyTorch's rotary
     pipeline = type(PIPELINES[kind], (torch.nn.Module,), {})()
     pipeline.transformer = transformer.eval()
     return pipeline

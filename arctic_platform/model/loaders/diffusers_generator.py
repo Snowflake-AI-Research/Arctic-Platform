@@ -28,6 +28,7 @@ The loader is selected only by name (``ModelSpec.loader="diffusers_generator"``)
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -120,6 +121,9 @@ def load_diffusers_generator(ctx: LoaderContext) -> LoadedModel:
     from arctic_platform.generation.adapters import ADAPTER_ATTRIBUTE
 
     _validate_spec(ctx.spec)
+    # transformers otherwise swaps the text encoder's modules for kernels it downloads from the Hub as it loads them,
+    # which fails on a host without Hub access.
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
     path = str(ctx.spec.model_path_or_name)
     family = families.resolve_family(path)
     builders = {families.WAN: _wan, families.QWEN_IMAGE: _qwen_image}
