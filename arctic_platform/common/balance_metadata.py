@@ -80,21 +80,22 @@ def assert_contiguous_rollout_blocks(prompts, rollout_n) -> None:
 def apply_balance_metadata(context: dict, meta: dict, input_ids, prompts) -> dict:
     """Copy the client balance stamp onto the Cortex context.
 
-    ``True`` and ``False`` are both kept. A missing switch stays missing, and
-    the server treats that as balance on. ``prompt_group_ids`` are copied from
-    the client stamp even when balancing is off, because a prompt-mean loss
-    counts rows by that key. This function does not derive them. Only a real
-    ``True`` turns ZoRRo on. Legacy balancer keys are removed.
+    The switch is copied as sent; the service validates it. A missing switch
+    stays missing, and the server treats that as balance on.
+    ``prompt_group_ids`` are copied from the client stamp even when balancing
+    is off, because a prompt-mean loss counts rows by that key. This function
+    does not derive them. Only a real ``True`` turns ZoRRo on. Legacy balancer
+    keys are removed.
     """
     import torch
 
     for key in LEGACY_BALANCE_KEYS:
         context.pop(key, None)
-    balance_batch = meta.get("balance_batch", None)
-    if balance_batch is True or balance_batch is False:
-        context["balance_batch"] = balance_batch
-    else:
+    balance_batch = meta.get("balance_batch")
+    if balance_batch is None:
         context.pop("balance_batch", None)
+    else:
+        context["balance_batch"] = balance_batch
     if meta.get("zorro_train_enable") is True:
         context["zorro_train_enable"] = True
         for key in ZORRO_SPLIT_KEYS:
@@ -169,7 +170,7 @@ def stamp_balance_meta(meta: dict, *, balance_batch: bool, zorro_train_enable: b
     for key in LEGACY_BALANCE_KEYS:
         meta.pop(key, None)
     meta.pop("prompt_group_ids", None)
-    meta["balance_batch"] = True if balance_batch else False
+    meta["balance_batch"] = balance_batch
     if not balance_batch or not zorro_train_enable:
         return
     group_ids = rollout_prompt_group_ids(prompts, prompts, rollout_n)

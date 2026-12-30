@@ -38,6 +38,7 @@ from arctic_platform._dependency_groups import require_any_dep_group
 from arctic_platform.common.deepspeed_worker import DeepSpeedWorker
 from arctic_platform.common.deepspeed_worker import spawn_and_initialize_workers
 from arctic_platform.common.ray_cluster import init_ray_cluster
+from arctic_platform.common.request_models import validate_forward_backward_request
 from arctic_platform.common.server import ArcticRLServerState
 from arctic_platform.common.utils import finalize_fwd_bwd_metrics
 from arctic_platform.common.utils import log_dp_shard_tokens
@@ -1025,6 +1026,8 @@ class ArcticRLRayServer:
 
         tname = timers.start("xyz fwd_bwd: _verify_job")
         self._verify_job(job_id, "training")
+        # The one validation of the request's meta and processing. Code behind this trusts them.
+        validate_forward_backward_request(batch)
         self._validate_training_media(job_id, batch)
         workers = self.training_workers
         timers.stop_and_print_elapsed(tname)
