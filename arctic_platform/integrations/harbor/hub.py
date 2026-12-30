@@ -68,7 +68,8 @@ HUB_JOBS_URL = "https://hub.harborframework.com/jobs"
 # Hub keeps serving each dated version, so this moves only when the calls below do.
 API_VERSION = "2026-12-07.websocket-trial-summary-relay-url"
 DEFAULT_HUB_AGENT = "pi"
-MODEL_API_FORMAT = "openai_chat_completions"
+# The API each agent calls its model with; the rest use chat completions. The proxy serves all three.
+MODEL_API_FORMATS = {"claude-code": "anthropic_messages", "codex": "openai_responses"}
 TERMINAL_STATES = frozenset({"finished", "cancelled"})
 
 # Hub gives each API key 600 request tokens a minute: 10 per job submit, 1 per other call.
@@ -184,7 +185,7 @@ def job_config(settings: HubSettings, task: str, n: int, ref: str | None = None)
             dict(
                 name=settings.agent,
                 model_name=settings.model_name,
-                model_api_format=MODEL_API_FORMAT,
+                model_api_format=MODEL_API_FORMATS.get(settings.agent, "openai_chat_completions"),
                 skip_model_parsing=True,
                 kwargs=dict(max_turns=settings.max_turns),
             )

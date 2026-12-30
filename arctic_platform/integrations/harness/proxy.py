@@ -14,11 +14,13 @@
 # limitations under the License.
 """OpenAI chat server in front of Cortex ``generate``.
 
-Any harness that already speaks chat completions points its client at
+Any harness that already speaks chat completions, Anthropic Messages, or
+OpenAI Responses points its client at
 ``url_for(rollout_id)`` with the key from ``issue``. Each call is stored as an
 episode. A request that continues the same messages is sent to ``generate``
 with the previous sampled token ids still in the prompt. OpenHands, OpenCode,
-and Codex are clients of this server. None of them are imported here.
+Claude Code, and Codex are clients of this server. None of them are imported
+here.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ import time
 import uuid
 from collections.abc import Awaitable
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from aiohttp import web
@@ -41,6 +44,9 @@ from arctic_platform.integrations.harness.episodes import plan_prompt
 from arctic_platform.integrations.harness.episodes import remember
 from arctic_platform.integrations.harness.tool_parser import QWEN
 from arctic_platform.integrations.harness.tool_parser import ToolFormat
+from arctic_platform.integrations.harness.wire_formats import ANTHROPIC_MESSAGES
+from arctic_platform.integrations.harness.wire_formats import OPENAI_RESPONSES
+from arctic_platform.integrations.harness.wire_formats import WireFormat
 
 GenerateFn = Callable[[list[int], dict[str, Any], str | None], Awaitable[dict[str, Any]]]
 
@@ -66,11 +72,12 @@ def _numeric_logprobs(raw: Any, length: int) -> list[float] | None:
     return values
 
 
-def _error(status: int, message: str) -> web.Response:
-    return web.json_response(
-        dict(error=dict(message=message, type="BadRequestError", code=status)),
-        status=status,
-    )
+class _Refused(Exception):
+    """A request the proxy answers with an HTTP error."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class ChatCompletionsProxy:
@@ -140,6 +147,8 @@ class ChatCompletionsProxy:
         app = web.Application(client_max_size=256 * 1024 * 1024)
         app.router.add_post("/v1/chat/completions", self._chat_completions)
         app.router.add_post("/r/{routing_key}/v1/chat/completions", self._chat_completions)
+        for wire in (ANTHROPIC_MESSAGES, OPENAI_RESPONSES):
+            app.router.add_post(f"/r/{{routing_key}}{wire.path}", partial(self._translated, wire))
         app.router.add_get("/health", self._health)
         app.router.add_get("/v1/models", self._models)
         app.router.add_get("/r/{routing_key}/v1/models", self._models)
@@ -238,15 +247,43 @@ class ChatCompletionsProxy:
                 params[key] = body[key]
         return params
 
-    async def _chat_completions(self, request: web.Request) -> web.Response:
+    async def _chat_completions(self, request: web.Request) -> web.StreamResponse:
         try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _error(400, "request body is not valid JSON")
+            body = await _json_body(request)
+            completion = await self._complete(request, body)
+        except _Refused as exc:
+            error = dict(message=str(exc), type="BadRequestError", code=exc.status)
+            return web.json_response(dict(error=error), status=exc.status)
+        if not body.get("stream"):
+            return web.json_response(completion)
+        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        chunks = [f"data: {json.dumps(chunk)}\n\n" for chunk in stream_chunks(completion, include_usage)]
+        return await _send_events(request, [*chunks, "data: [DONE]\n\n"])
+
+    async def _translated(self, wire: WireFormat, request: web.Request) -> web.StreamResponse:
+        """Answer a request in another API's format, sampled and recorded as the chat request it amounts to."""
+        try:
+            body = await _json_body(request)
+            try:
+                chat = wire.request(body)
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise _Refused(400, f"cannot read the request: {exc!r}") from None
+            completion = await self._complete(request, chat)
+        except _Refused as exc:
+            return web.json_response(wire.error(exc.status, str(exc)), status=exc.status)
+        if not body.get("stream"):
+            return web.json_response(wire.reply(completion, body))
+        events = wire.events(completion, body)
+        return await _send_events(
+            request, [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events]
+        )
+
+    async def _complete(self, request: web.Request, body: dict[str, Any]) -> dict[str, Any]:
+        """Sample the reply to a chat request, record the turn, and return the chat completion."""
         if body.get("n", 1) != 1:
-            return _error(400, "only n=1 is supported")
+            raise _Refused(400, "only n=1 is supported")
         if "messages" not in body:
-            return _error(400, "messages is required")
+            raise _Refused(400, "messages is required")
         if self._template_kwargs:
             body["chat_template_kwargs"] = {**self._template_kwargs, **(body.get("chat_template_kwargs") or {})}
 
@@ -255,7 +292,7 @@ class ChatCompletionsProxy:
             with self._mu:
                 session = self._session(routing_key)
                 if not _bearer_ok(request, session.api_key):
-                    return _error(401, "invalid api key")
+                    raise _Refused(401, "invalid api key")
                 snapshot = Session(
                     episodes=list(session.episodes),
                     messages=list(session.messages),
@@ -264,7 +301,7 @@ class ChatCompletionsProxy:
                 )
             prompt_ids, extended = await asyncio.to_thread(plan_prompt, snapshot, self._tokenizer, body)
             if len(prompt_ids) >= self._max_model_len:
-                return _error(
+                raise _Refused(
                     400,
                     f"This model's maximum context length is {self._max_model_len} tokens. "
                     f"However, your request has {len(prompt_ids)} input tokens.",
@@ -273,7 +310,7 @@ class ChatCompletionsProxy:
             try:
                 result = await self._generate_fn(prompt_ids, params, routing_key)
             except Exception as exc:
-                return _error(500, f"Cortex generate failed: {exc}")
+                raise _Refused(500, f"Cortex generate failed: {exc}") from exc
 
             response_ids = [int(token) for token in result.get("token_ids") or []]
             text = self._tool_format.decode(self._tokenizer, response_ids)
@@ -297,7 +334,7 @@ class ChatCompletionsProxy:
         finish_reason = result.get("finish_reason") or "stop"
         if len(tool_calls) > 0 and finish_reason == "stop":
             finish_reason = "tool_calls"
-        completion = dict(
+        return dict(
             id=f"chatcmpl-{uuid.uuid4().hex}",
             object="chat.completion",
             created=int(time.time()),
@@ -318,16 +355,22 @@ class ChatCompletionsProxy:
             ),
             prompt_token_ids=prompt_ids,
         )
-        if not body.get("stream"):
-            return web.json_response(completion)
-        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
-        await response.prepare(request)
-        for chunk in stream_chunks(completion, include_usage):
-            await response.write(f"data: {json.dumps(chunk)}\n\n".encode())
-        await response.write(b"data: [DONE]\n\n")
-        await response.write_eof()
-        return response
+
+
+async def _json_body(request: web.Request) -> dict[str, Any]:
+    try:
+        return await request.json()
+    except json.JSONDecodeError:
+        raise _Refused(400, "request body is not valid JSON") from None
+
+
+async def _send_events(request: web.Request, events: list[str]) -> web.StreamResponse:
+    response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+    await response.prepare(request)
+    for event in events:
+        await response.write(event.encode())
+    await response.write_eof()
+    return response
 
 
 def stream_chunks(completion: dict[str, Any], include_usage: bool) -> list[dict[str, Any]]:
