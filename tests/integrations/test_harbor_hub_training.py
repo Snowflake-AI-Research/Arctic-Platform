@@ -96,6 +96,60 @@ def test_data_parallel_ranks_leave_out_sequence_parallelism():
     assert train.data_parallel_ranks(types.SimpleNamespace(config=moe)) == 1
 
 
+class _ReplayClient:
+    """Records what a router-replay job is sent."""
+
+    def __init__(self, router_replay):
+        job = _catalog_job()
+        job["sub_job_configs"][0]["training_config"]["router_replay"] = router_replay
+        self.config = types.SimpleNamespace(to_cortex=lambda: job["sub_job_configs"])
+        self.jobs = types.SimpleNamespace(sampling="j:sampling:0")
+        self.sent = []
+
+    def bootstrap_router_replay(self, max_cache_bytes):
+        self.sent.append(("bootstrap", max_cache_bytes))
+
+    def router_replay_discard(self, sample_ids):
+        self.sent.append(("discard", sample_ids))
+
+    def fwd_bwd(self, batch, *, processing, router_replay):
+        self.sent.append(("fwd_bwd", batch.get("rr_sample_ids"), router_replay))
+        return {}
+
+    def step(self, *, learning_rate):
+        return {}
+
+
+def test_an_moe_job_trains_each_sequence_with_the_routing_it_was_sampled_with():
+    client = _ReplayClient(dict(enabled=True, max_cache_bytes=5))
+    replay = train.RouterReplay(client, tokenizer=None)
+    params, first = replay.tag(dict(max_tokens=4))
+    assert params == dict(max_tokens=4, dss_sample_id=first)
+    (_, last), (_, unused) = replay.tag({}), replay.tag({})
+    turns = [_episode([1, 2], [3]), _episode([1, 2, 3, 9], [4], extended=True)]
+    turns[0].sample_id, turns[1].sample_id = first, last
+    sequence, _ = train.sequences_for([[_graded(1.0, turns), _graded(0.0, turns)]])
+    # The last call was prompted with every token before it, so its routing is the sequence's.
+    assert sequence.sample_id == last
+    train.train_step(client, {}, sample_ids=replay.sample_ids([sequence]))
+    replay.discard_unused()
+    replay.discard_unused()
+    assert client.sent == [
+        ("bootstrap", 5),
+        ("fwd_bwd", [last], dict(sampling_job_id="j:sampling:0")),
+        ("discard", sorted([first, unused])),
+    ]
+
+
+def test_a_dense_job_has_no_router_replay():
+    client = _ReplayClient(None)
+    replay = train.RouterReplay(client, tokenizer=None)
+    assert replay.tag(dict(max_tokens=4)) == (dict(max_tokens=4), None)
+    train.train_step(client, {}, sample_ids=replay.sample_ids([_sequence(3)]))
+    replay.discard_unused()
+    assert client.sent == [("fwd_bwd", None, None)]
+
+
 def test_equal_groups_train_with_no_advantage_and_masked_rollouts_add_no_sequence():
     turn = [_episode([1], [2])]
     # They still count toward the step's token mean, so the update's size doesn't depend on how many groups were

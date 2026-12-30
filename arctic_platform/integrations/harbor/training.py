@@ -42,6 +42,7 @@ import signal
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
@@ -76,7 +77,8 @@ from arctic_platform.integrations.harbor.hub import HubSettings
 from arctic_platform.integrations.harbor.hub import dataset_tasks
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import save_rollout
-from arctic_platform.integrations.harness.episodes import training_sequences
+from arctic_platform.integrations.harness.episodes import sequence_from_chain
+from arctic_platform.integrations.harness.episodes import split_chains
 from arctic_platform.integrations.harness.generator import Grade
 from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
 
@@ -269,9 +271,12 @@ def sequences_for(groups: list[GradedGroup]) -> list[TrainSequence]:
         for rollout, grade in group:
             if grade.exhausted:
                 continue
-            for prompt, response, mask in training_sequences(rollout.episodes, step_wise=True):
+            for chain in split_chains(rollout.episodes):
+                prompt, response, mask = sequence_from_chain(chain)
                 if any(mask):
-                    sequences.append(sequence_from_rollout(prompt, response, grade.reward - mean, loss_mask=mask))
+                    sequence = sequence_from_rollout(prompt, response, grade.reward - mean, loss_mask=mask)
+                    # The last call's prompt and response are the whole sequence, so its routing covers every token.
+                    sequences.append(replace(sequence, sample_id=chain[-1].sample_id))
     return sequences
 
 
@@ -379,6 +384,50 @@ def data_parallel_ranks(client: ArcticRLClient) -> int:
     (training,) = (sub for sub in client.config.to_cortex() if sub["job_type"] == "training")
     settings = training["training_config"]
     return max(1, settings["n_gpus"] // (settings.get("sp_size") or 1))
+
+
+class RouterReplay:
+    """Trains an MoE model with the expert routing its rollouts were sampled with.
+
+    The sampler keeps each generate call's routing under an id until a training
+    batch uses it, so ids no batch used are discarded after every step.
+    """
+
+    def __init__(self, client: ArcticRLClient, tokenizer: Any) -> None:
+        self._client = client
+        self._tokenizer = tokenizer
+        self._held: set[str] = set()
+        (training,) = (sub for sub in client.config.to_cortex() if sub["job_type"] == "training")
+        settings = training["training_config"].get("router_replay") or {}
+        self.enabled = bool(settings.get("enabled"))
+        if self.enabled:
+            client.bootstrap_router_replay(settings.get("max_cache_bytes"))
+
+    def tag(self, sampling_params: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """``sampling_params`` that file the call's routing under a new id, and the id."""
+        if not self.enabled:
+            return sampling_params, None
+        sample_id = uuid.uuid4().hex
+        self._held.add(sample_id)
+        params = dict(sampling_params, dss_sample_id=sample_id)
+        stops = params.get("stop") or []
+        if stops := [stops] if isinstance(stops, str) else stops:
+            params["dss_stop_token_sequences"] = [
+                self._tokenizer.encode(stop, add_special_tokens=False) for stop in stops
+            ]
+        return params, sample_id
+
+    def sample_ids(self, batch: list[TrainSequence]) -> list[str] | None:
+        if not self.enabled:
+            return None
+        ids = [str(sequence.sample_id) for sequence in batch]
+        self._held.difference_update(ids)
+        return ids
+
+    def discard_unused(self) -> None:
+        held, self._held = sorted(self._held), set()
+        if held:
+            self._client.router_replay_discard(held)
 
 
 def checkpoint_id(saved: dict) -> str:
@@ -501,6 +550,7 @@ def train(
     plan: Plan,
     run_dir: Path,
     ranks: int = 1,
+    replay: RouterReplay | None = None,
 ) -> dict[str, float]:
     """Evaluate, then train ``max_steps`` steps; return the last step's metrics.
 
@@ -546,6 +596,7 @@ def train(
                     context=context,
                     learning_rate=config.learning_rate,
                     processing=grpo_processing(len(batch)),
+                    sample_ids=replay.sample_ids(batch) if replay else None,
                 )
                 metrics["train/updates"] += 1
             client.sync_weights()
@@ -555,6 +606,8 @@ def train(
         else:
             logger.warning("Step %d: every group's rewards were equal, so there is nothing to train on", step)
 
+        if replay:
+            replay.discard_unused()
         if (config.save_every and step % config.save_every == 0) or step == config.max_steps:
             line = Checkpoint(job=client.transport.job_id, checkpoint=checkpoint_id(client.save_checkpoint()))
             with (run_dir / "checkpoints.jsonl").open("a", encoding="utf-8") as file:
@@ -692,9 +745,12 @@ def _train_on_cortex(
         # The proxy samples on its own event loop, through a second client on the same job.
         sampler = AsyncArcticRLClient(client.reconnect_config())
 
+        replay = RouterReplay(client, tokenizer)
+
         async def generate(prompt_ids: list[int], sampling_params: dict[str, Any], routing_key: str | None) -> dict:
-            (result,) = await sampler.generate([list(prompt_ids)], sampling_params, routing_key)
-            return result
+            params, sample_id = replay.tag(sampling_params)
+            (result,) = await sampler.generate([list(prompt_ids)], params, routing_key)
+            return dict(result, sample_id=sample_id)
 
         proxy = ChatCompletionsProxy(
             generate_fn=generate,
@@ -709,7 +765,7 @@ def _train_on_cortex(
         try:
             runner.start()
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-            return train(config, client, runner, pad_token_id, plan, run_dir, data_parallel_ranks(client))
+            return train(config, client, runner, pad_token_id, plan, run_dir, data_parallel_ranks(client), replay)
         finally:
             runner.close()
             proxy.stop()

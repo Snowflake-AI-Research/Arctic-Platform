@@ -102,6 +102,8 @@ class TrainSequence:
     input_ids: list[int]
     labels: list[int]
     advantage: float = 0.0
+    # The generate call that sampled it, whose expert routing a router-replay job trains with.
+    sample_id: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.input_ids) != len(self.labels):
@@ -242,6 +244,7 @@ def train_step(
     context: dict[str, torch.Tensor] | None = None,
     learning_rate: float | None = None,
     processing: dict | None = None,
+    sample_ids: Sequence[str] | None = None,
 ) -> tuple[dict, dict]:
     """One ``fwd_bwd`` + ``step``, in the Cortex RPC batch shape.
 
@@ -252,6 +255,11 @@ def train_step(
     batch: dict[str, Any] = {"args": [], "kwargs": kwargs}
     if context:
         batch["context"] = context
-    fwd_bwd_result = client.fwd_bwd(batch, processing=processing)
+    router_replay = None
+    if sample_ids is not None:
+        # Each row trains with the expert routing its generate call used, which the sampler then forgets.
+        batch.update(rr_sample_ids=list(sample_ids), rr_discard=True)
+        router_replay = dict(sampling_job_id=client.jobs.sampling)
+    fwd_bwd_result = client.fwd_bwd(batch, processing=processing, router_replay=router_replay)
     step_result = client.step(learning_rate=learning_rate)
     return fwd_bwd_result, step_result
