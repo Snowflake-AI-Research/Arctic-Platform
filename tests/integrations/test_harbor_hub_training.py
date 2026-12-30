@@ -257,6 +257,10 @@ def test_settings_that_would_fail_after_provisioning_are_refused(tmp_path, setti
         train.load_config(path)
 
 
+def test_a_run_that_only_evaluates_has_no_training_response_to_fit():
+    assert train.HubTrainingConfig(max_steps=0, num_eval_tasks=8, max_seq_len=131072).max_seq_len == 131072
+
+
 def test_an_empty_config_keeps_every_default(tmp_path):
     path = tmp_path / "config.json"
     path.write_text("{}")

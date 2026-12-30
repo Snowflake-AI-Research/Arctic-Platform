@@ -216,7 +216,7 @@ class HubTrainingConfig(BaseModel):
         if self.max_tokens >= self.max_seq_len:
             raise ValueError(f"max_tokens ({self.max_tokens}) must be below max_seq_len ({self.max_seq_len})")
         response_bytes = self.groups_per_batch * self.group_size * self.max_seq_len * _RESPONSE_BYTES_PER_TOKEN
-        if response_bytes > _RESPONSE_CAP_BYTES:
+        if self.max_steps and response_bytes > _RESPONSE_CAP_BYTES:
             raise ValueError(
                 f"{self.groups_per_batch} x {self.group_size} sequences of up to {self.max_seq_len} tokens can "
                 "exceed Cortex's 128 MiB response cap; lower groups_per_batch, group_size, or max_seq_len"
