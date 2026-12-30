@@ -39,3 +39,9 @@ def register(registry: Registry) -> None:
         },
         registry=registry,
     )
+    register_profile(
+        "qwen4_moe",
+        extends="qwen4_exp",
+        not_applicable={"attention.sparse_mla": "Qwen4-35B-A3B uses QSA attention, not sparse MLA"},
+        registry=registry,
+    )

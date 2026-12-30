@@ -420,3 +420,22 @@ def test_initialize_logs_clear_cache_on_weight_sync(value, caplog):
 
     asyncio.run(run())
     assert f"clear_cache_on_weight_sync={value}" in caplog.text
+
+
+@pytest.mark.parametrize("path", ["sync_weights", "sync_weights_broadcast"])
+def test_pool_forwards_the_senders_w13_layout_only_when_declared(path):
+    async def run():
+        pool = _pool([])
+        received: list[dict] = []
+
+        async def receive(*args, **kwargs):
+            received.append(kwargs)
+            return {"status": "done", "params_loaded": 1}
+
+        setattr(pool._workers[0], path, _RemoteMethod(receive))
+        await _run_sync(pool, path)
+        await _run_sync(pool, path, w13_layout="halves")
+        assert "w13_layout" not in received[0]
+        assert received[1]["w13_layout"] == "halves"
+
+    asyncio.run(run())

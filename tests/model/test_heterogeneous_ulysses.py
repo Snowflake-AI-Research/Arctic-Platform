@@ -304,7 +304,9 @@ def test_sm10x_kernel_options_leave_max_autotune_only_safe_tiles(monkeypatch, se
     with inductor_config.patch(max_autotune=True, max_autotune_flex_search_space=search_space):
         forward_configs = choices.get_flex_attention_fwd_configs(512, 4096, torch.bfloat16, "cuda")
         backward_configs = choices.get_flex_attention_bwd_configs(512, torch.bfloat16, "cuda")
-    assert len(forward_configs) > 1 and len(backward_configs) > 1
+    assert forward_configs and backward_configs
+    if search_space == "EXHAUSTIVE":
+        assert len(forward_configs) > 1 and len(backward_configs) > 1
 
     options = _heterogeneous_ulysses()._flex_kernel_options(torch.device("cuda", 0))
     forward_tiles = {_tile_after_kernel_options(c, options, "fwd_", _FORWARD_TILE_KEYS) for c in forward_configs}

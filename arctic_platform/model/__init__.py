@@ -52,6 +52,7 @@ from arctic_platform.model.loader import LoaderContext
 from arctic_platform.model.loader import ModelParallelismMetadata
 from arctic_platform.model.loader import canonical_parameter_name
 from arctic_platform.model.loader import freeze_fp8_weights_and_scales
+from arctic_platform.model.loader import freeze_moe_router
 from arctic_platform.model.loader import model_parallelism_metadata_from_config
 from arctic_platform.model.loader import register_loader
 from arctic_platform.model.loader import select_loader
@@ -70,6 +71,7 @@ from arctic_platform.model.weight_export import WeightExportContract
 from arctic_platform.model.weight_export import checkpoint_peft_adapter_dir
 from arctic_platform.model.weight_export import gather_peft_adapter_state_dict
 from arctic_platform.model.weight_export import hf_checkpoint_name_map
+from arctic_platform.model.weight_export import hf_export_config
 from arctic_platform.model.weight_export import hf_export_parameter_name
 from arctic_platform.model.weight_export import hf_sync_name_map
 from arctic_platform.model.weight_export import iter_lora_weights
@@ -82,6 +84,7 @@ from arctic_platform.model.weight_export import save_exported_state_dict
 from arctic_platform.model.weight_export import save_hf_pretrained
 from arctic_platform.model.weight_export import save_peft_adapters
 from arctic_platform.model.weight_export import supports_weight_format
+from arctic_platform.model.weight_export import sync_export_layout
 from arctic_platform.model.weight_export import validate_lora_sync_trainable_parameters
 from arctic_platform.model.weight_export import weight_export_contract
 
@@ -105,12 +108,14 @@ __all__ = [
     "ds_worker_moe_model_spec",
     "effective_fused_cross_entropy",
     "freeze_fp8_weights_and_scales",
+    "freeze_moe_router",
     "freeze_vision_encoder_without_dummy_forward",
     "gather_peft_adapter_state_dict",
     "get_language_model",
     "hf_text_model_type",
     "get_vision_encoder",
     "hf_checkpoint_name_map",
+    "hf_export_config",
     "hf_export_parameter_name",
     "hf_sync_name_map",
     "iter_lora_weights",
@@ -137,6 +142,7 @@ __all__ = [
     "save_hf_pretrained",
     "save_peft_adapters",
     "supports_weight_format",
+    "sync_export_layout",
     "TiledMlpPatch",
     "ZorroTrainPatch",
     "apply_patches",

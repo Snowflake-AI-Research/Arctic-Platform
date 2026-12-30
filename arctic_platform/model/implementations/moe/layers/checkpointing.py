@@ -37,6 +37,7 @@ _SELECTIVE_AC_MODEL_MODULE_PREFIXES = (
     _MODEL_IMPLEMENTATIONS_PREFIX + ".qwen35.models.",
     _MODEL_IMPLEMENTATIONS_PREFIX + ".qwen38.",
     "transformers.models.qwen4_exp.",
+    "transformers.models.qwen4_moe.",
 )
 
 

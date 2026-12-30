@@ -176,10 +176,11 @@ def real_vllm(monkeypatch):
 def _real_info(info_cls, hf_processor, model_type="cosmos3_omni"):
     """A real *info_cls* (vLLM's Cosmos3 or Qwen3-VL processing info) over a context with Cosmos3-Nano's ids."""
     config = SimpleNamespace(model_type=model_type, vision_start_token_id=START, video_token_id=VIDEO,
-                             vision_end_token_id=END)
+                             vision_end_token_id=END, vision_config=SimpleNamespace(spatial_merge_size=2))
     ctx = SimpleNamespace(
         get_hf_config=lambda *args, **kwargs: config,
         get_hf_processor=lambda *args, **kwargs: hf_processor,
+        get_merged_mm_kwargs=lambda kwargs: kwargs,
         get_tokenizer=lambda: None,
     )
     return info_cls(ctx)

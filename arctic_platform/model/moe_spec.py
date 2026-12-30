@@ -172,6 +172,7 @@ def ds_worker_moe_model_spec(model_name: str, ds_worker_config: dict) -> ModelSp
         "comm_sms": "deepep_num_sms",
         "comm_token_chunk": "deepep_token_chunk_size",
         "grouped_mm": "moe_use_grouped_mm",
+        "freeze_router": "freeze_moe_router",
     }
     if set(moe) - moe_keys.keys():
         raise ValueError("unsupported expert-parallel worker moe options")

@@ -97,6 +97,17 @@ def tensor_manifest(value) -> dict:
     }
 
 
+class WeightSyncManifestComparison:
+    """Compare each receiver's tensor digests with the sender's manifest."""
+
+    def __init__(self, sent_manifest: dict[str, Any]):
+        self.sent = {name: entry["sha256"] for name, entry in sent_manifest.items()}
+
+    def differing(self, received_manifest: dict[str, Any]) -> list[str]:
+        received = {name: entry["sha256"] for name, entry in received_manifest.items()}
+        return sorted(name for name in self.sent.keys() | received.keys() if self.sent.get(name) != received.get(name))
+
+
 def checkpoint_shard_rows(rows: int, parts: int) -> list[tuple[int, int]]:
     """Row ranges of the ``parts`` shards a checkpoint stores a ``rows``-row table in.
 
