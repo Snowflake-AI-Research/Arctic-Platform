@@ -265,6 +265,9 @@ def test_a_rank_that_fails_in_its_send_ends_the_exchange_on_every_rank_and_the_n
     assert all(group.nccl is rebuilt.built[rank] for rank, group in enumerate(groups))
     assert torch.equal(rxs[0].pop("rr1:c"), torch.full(CAPTURE_SHAPE, 3, dtype=torch.uint8))
     assert [group.stats()["n_comm_rebuilds"] for group in groups] == [1, 1, 1, 1]
+    for group in groups:
+        group.close()
+    assert all(("abort",) in comm.trace for comm in rebuilt.built.values())  # closing destroys a rebuilt comm
 
 
 def test_completed_sender_keeps_its_capture_until_every_rank_succeeds(rebuilt):
