@@ -30,6 +30,7 @@ from arctic_platform.client.transports.cortex import CortexTransport
 from arctic_platform.integrations.harbor import training as train
 from arctic_platform.integrations.harbor.hub import HubError
 from arctic_platform.integrations.harbor.hub import HubRollout
+from arctic_platform.integrations.harbor.hub import RewardNameError
 from arctic_platform.integrations.harness.episodes import Episode
 from arctic_platform.integrations.harness.generator import Grade
 
@@ -194,6 +195,22 @@ def test_a_step_hub_graded_none_of_runs_again(tmp_path):
         train.run_groups(
             _FlakyRunner(failures=2), [("org/task", "")], 2, "arctic-step1", tmp_path, retry_delays_s=(0,)
         )
+
+
+def test_scores_without_a_named_reward_stop_the_run_at_once(tmp_path):
+    class _Unnamed:
+        calls = 0
+
+        def submit(self, groups, name):
+            self.calls += 1
+            future = concurrent.futures.Future()
+            future.set_exception(RewardNameError("its verifier reported accuracy, style and none is named reward"))
+            return future
+
+    runner = _Unnamed()
+    with pytest.raises(RewardNameError):
+        train.run_groups(runner, [("org/task", "")], 2, "arctic-step1", tmp_path, retry_delays_s=(0,))
+    assert runner.calls == 1
 
 
 def test_only_numeric_cortex_metrics_are_kept():

@@ -74,6 +74,7 @@ from arctic_platform.integrations.harbor.hub import HubGroup
 from arctic_platform.integrations.harbor.hub import HubRollout
 from arctic_platform.integrations.harbor.hub import HubRunner
 from arctic_platform.integrations.harbor.hub import HubSettings
+from arctic_platform.integrations.harbor.hub import RewardNameError
 from arctic_platform.integrations.harbor.hub import dataset_tasks
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import save_rollout
@@ -538,7 +539,7 @@ def run_groups(
             groups = runner.submit([HubGroup(task, n, ref) for task, ref in tasks], name).result()
             break
         except HubError as exc:
-            if delay is None:
+            if delay is None or isinstance(exc, RewardNameError):
                 raise
             logger.warning("%s\nRunning %s again in %.0f seconds.", exc, name, delay)
             time.sleep(delay)
@@ -575,6 +576,8 @@ def train(
         traj_dir = traj_root / f"step_{step}" / "eval"
         try:
             groups = run_groups(runner, plan.eval_tasks, config.eval_group_size, f"arctic-eval-step{step}", traj_dir)
+        except RewardNameError:
+            raise
         except HubError:
             logger.exception("Step %d: skipping eval, which Hub could not grade", step)
             return {}

@@ -222,6 +222,10 @@ class FakeHub:
 
     async def _manifest(self, request: web.Request) -> web.Response:
         self._check(request)
+        if request.match_info["name"].startswith("archives"):
+            names = ["ifeval_1.tar.gz"] + ["fix-git"] * (request.match_info["name"] == "archives-and-tasks")
+            tasks = [dict(organization_name="nemotron", task_name=n, content_hash="c") for n in names]
+            return web.json_response(dict(tasks=tasks))
         if request.match_info["name"] != "terminal-bench-2":
             return web.json_response(dict(detail="not found"), status=404)
         self.manifest_versions.append(request.match_info["version"])
@@ -358,6 +362,16 @@ def test_a_dataset_lists_its_tasks_pinned_to_their_content():
             asyncio.run(dataset_tasks("terminal-bench/nope", hub.url))
         with pytest.raises(HubError, match="org/name"):
             asyncio.run(dataset_tasks("terminal-bench-2", hub.url))
+    finally:
+        hub.stop()
+
+
+def test_tasks_hub_refuses_to_run_are_left_out():
+    hub = FakeHub([])
+    try:
+        assert asyncio.run(dataset_tasks("org/archives-and-tasks", hub.url)) == [("nemotron/fix-git", "sha256:c")]
+        with pytest.raises(HubError, match="refuses 1 of org/archives's tasks for their names, like .*tar.gz"):
+            asyncio.run(dataset_tasks("org/archives", hub.url))
     finally:
         hub.stop()
 
