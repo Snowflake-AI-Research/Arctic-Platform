@@ -25,6 +25,7 @@ import json
 from threading import Event
 
 import pytest
+from pydantic_config.cli import ConfigFileError
 
 from arctic_platform.integrations.prime_rl import checkpoint
 from arctic_platform.integrations.prime_rl import rl
@@ -230,6 +231,28 @@ def test_resume_into_a_new_job(load_config, resume_launch):
     assert jobs.cancelled == ["JOB_1", "JOB_2", "JOB_3"]
     assert "cancelled" not in record
     assert all(teacher["cancelled"] for teacher in record["teachers"].values())
+
+
+@pinned_examples
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [((), 5400), (("--cortex.job-ready-timeout", "7200.5"), 9001), (("--cortex.idle-timeout-seconds", "0"), 0)],
+)
+def test_created_jobs_outlast_the_wait_for_the_others(load_config, fake_cortex, args, expected):
+    # Nothing keeps a running job alive until every job runs, so each must outlast the wait for the rest.
+    config = load_config(MOPD, *args)
+    fake_cortex.fail_on = "JOB_2"
+
+    with pytest.raises(RuntimeError, match="ended failed before running"):
+        rl.cortex_rl(config)
+
+    [jobs] = fake_cortex.instances
+    assert [body["idle_timeout_seconds"] for body in jobs.created] == [expected] * len(jobs.created)
+
+
+def test_idle_timeout_range(load_config):
+    with pytest.raises(ConfigFileError, match="idle_timeout_seconds must be 0 or between 300 and 604800"):
+        load_config(MOPD, "--cortex.idle-timeout-seconds", "60")
 
 
 @pinned_examples

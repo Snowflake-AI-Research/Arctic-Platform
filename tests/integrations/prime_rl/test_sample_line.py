@@ -83,6 +83,7 @@ def test_the_mopd_example_maps_the_recipe_settings(load_config):
         32768,
     )
     assert "fp32_lm_head" not in training
+    assert config.fp32_lm_head and config.cortex.mamba_cache_dtype == "float32"
     assert config.trainer.rollout_transport.type == config.orchestrator.rollout_transport.type == "filesystem"
     assert config.orchestrator.model.client.base_url == [config.cortex.base_url]
 
@@ -162,7 +163,7 @@ def test_recompute_kv_on_update_is_accepted(load_config, example_dict, tmp_path)
 def test_without_the_engine_options_the_router_freeze_and_fall_mask_stay_off(load_config):
     config = load_config(MOPD)
     assert config.cortex.engine_options == [] and not config.freeze_router
-    assert "model_options" not in training_sub_job(config)["training_config"]
+    assert "moe" not in training_sub_job(config)["training_config"]["model_options"]
     processing = grpo_processing(
         config.trainer.loss,
         components=["ref_kl"],
@@ -178,7 +179,10 @@ def test_the_engine_options_freeze_the_router_and_mask_probability_falls(load_co
     data["cortex"]["engine_options"] = ["moe.freeze_router", "prob_fall_mask_max"]
     config = load_config(data)
     assert config.freeze_router
-    assert training_sub_job(config)["training_config"]["model_options"] == {"moe": {"freeze_router": True}}
+    assert training_sub_job(config)["training_config"]["model_options"] == {
+        "moe": {"freeze_router": True},
+        "lm_head": {"fp32": True},
+    }
     processing = grpo_processing(
         config.trainer.loss,
         components=["ref_kl"],
@@ -190,7 +194,7 @@ def test_the_engine_options_freeze_the_router_and_mask_probability_falls(load_co
     # The option alone freezes nothing: the model setting decides.
     data["trainer"]["model"]["freeze_moe_router"] = False
     config = load_config(data)
-    assert not config.freeze_router and "model_options" not in training_sub_job(config)["training_config"]
+    assert not config.freeze_router and "moe" not in training_sub_job(config)["training_config"]["model_options"]
 
 
 def _rl_env(data: dict) -> None:

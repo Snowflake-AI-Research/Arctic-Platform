@@ -7,7 +7,8 @@
 # Mirrored from the recipe: group_size 1 and a 512-sample batch with up to 4 off-policy steps; every action
 # token is distilled (opd on every env), so the trainer's custom cispo + ref_kl loss reduces to its ref_kl
 # term, clip(log pi_teacher - log pi, -5, 5) with the one-sided trust region and the 1e-3 squared-log-ratio
-# term; AdamW at a constant 2e-6 with beta2 0.98, eps 1e-15 and no weight decay; an fp32 LM head; router
+# term; AdamW at a constant 2e-6 with beta2 0.98, eps 1e-15 and no weight decay; an fp32 LM head (on the
+# trainer, the policy's sampler and both teachers); an fp32 recurrent-state cache on every sampler; router
 # replay (the training forward reuses the experts the sampler routed each token to); the qwen3.5 renderer
 # with thinking on and every turn's reasoning kept in the prompt; orchestrator.recompute_kv_on_update (a
 # Cortex weight sync re-prefills in-flight generations). The recipe also freezes the MoE routers and masks the
@@ -105,6 +106,9 @@ type = "opd"
 [orchestrator.train.env.algo.teacher]
 name = "teacher-logic"
 base_url = ["http://localhost:8002/v1"]
+
+[cortex]
+mamba_cache_dtype = "float32"
 
 [cortex.training]
 model_provider = "arctic"

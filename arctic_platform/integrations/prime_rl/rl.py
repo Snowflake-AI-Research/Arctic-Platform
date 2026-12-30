@@ -67,6 +67,10 @@ from .config import CortexWorkerResume
 from .jobs import CortexJobs
 from .jobs import job_body
 from .jobs import teacher_job_body
+from .proof import RUN_FILE
+from .proof import ProofRecorder
+from .proof import check_fresh
+from .proof import run_record
 
 WORKER_MODULE = "arctic_platform.integrations.prime_rl.worker"
 TEACHER_MODULE = "arctic_platform.integrations.prime_rl.teacher"
@@ -387,6 +391,9 @@ def cortex_rl(config: CortexRLConfig) -> None:
         if left:
             logger.warning(f"The previous launch did not cancel its Cortex jobs {left}, which may still hold GPUs")
 
+    proof_dir = config.cortex.proof_dir
+    if proof_dir is not None:
+        check_fresh(proof_dir)
     body = job_body(config, load_optimizer_states=plan is None or plan.restores_optimizer)
     (config_dir / CORTEX_JOB_BODY).write_text(json.dumps(body, indent=2))
     components: list[tuple[str, Path | str]] = [("Cortex job", config_dir / CORTEX_JOB_BODY)]
@@ -403,6 +410,9 @@ def cortex_rl(config: CortexRLConfig) -> None:
     if config.dry_run:
         logger.success("Dry run complete. To start the run, remove --dry-run from your command.")
         return
+    if proof_dir is not None:
+        ProofRecorder(proof_dir).write_json(RUN_FILE, run_record(config))
+        logger.info(f"Recording the run's generations, teacher scores and training rows in {proof_dir}")
 
     if plan is not None:
         orphaned, superseded = drop_state_past(run_dir, plan.step)
