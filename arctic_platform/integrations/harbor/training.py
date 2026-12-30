@@ -34,6 +34,7 @@ import asyncio
 import difflib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -44,6 +45,7 @@ import time
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -59,6 +61,7 @@ from arctic_platform.client import ArcticClientConfig
 from arctic_platform.client import ArcticRLClient
 from arctic_platform.client import AsyncArcticRLClient
 from arctic_platform.client import CortexConfig
+from arctic_platform.client.training_loop import IGNORE_INDEX
 from arctic_platform.client.training_loop import TrainSequence
 from arctic_platform.client.training_loop import client_config
 from arctic_platform.client.training_loop import collate
@@ -247,7 +250,12 @@ def batches(tasks: list[Task], size: int, seed: int) -> Iterator[list[Task]]:
 
 
 def sequences_for(groups: list[GradedGroup]) -> list[TrainSequence]:
-    """One sequence per rollout, with its reward minus its group's mean as the advantage.
+    """The sequences a step trains on, each with its rollout's reward minus its group's mean as the advantage.
+
+    A rollout is one sequence as long as each model call's prompt continues the
+    last. A chat template that rewrites earlier turns, as Qwen3's does without
+    thinking, starts another one, so every turn trains on the prompt it was
+    sampled from.
 
     Rollouts of a group with equal rewards are kept at advantage 0: the loss
     averages over the step's tokens, so dropping them would scale the update
@@ -261,10 +269,29 @@ def sequences_for(groups: list[GradedGroup]) -> list[TrainSequence]:
         for rollout, grade in group:
             if grade.exhausted:
                 continue
-            for prompt, response, mask in training_sequences(rollout.episodes, step_wise=False):
+            for prompt, response, mask in training_sequences(rollout.episodes, step_wise=True):
                 if any(mask):
                     sequences.append(sequence_from_rollout(prompt, response, grade.reward - mean, loss_mask=mask))
     return sequences
+
+
+def minibatches(sequences: list[TrainSequence], ranks: int) -> list[list[TrainSequence]]:
+    """``sequences`` in as few batches as Cortex's response cap allows, each with a sequence for every rank.
+
+    One batch, unless rollouts split into many sequences. A batch with fewer
+    sequences than data-parallel ranks is filled with copies that carry no loss.
+    """
+    width = max(len(sequence.input_ids) for sequence in sequences)
+    limit = max(1, _RESPONSE_CAP_BYTES // (width * _RESPONSE_BYTES_PER_TOKEN))
+    count = math.ceil(len(sequences) / limit)
+    if count > 1:
+        # Neighbors come from one rollout; a shuffle gives each batch a mix of tasks.
+        sequences = random.Random(0).sample(sequences, len(sequences))
+    batches = [sequences[index::count] for index in range(count)]
+    for batch in batches:
+        filler = replace(batch[0], labels=[IGNORE_INDEX] * len(batch[0].labels), advantage=0.0)
+        batch.extend([filler] * (ranks - len(batch)))
+    return batches
 
 
 def grpo_processing(global_batch_size: int) -> dict:
@@ -345,6 +372,13 @@ def build_client_config(
         },
         ds_worker_config=worker,
     )
+
+
+def data_parallel_ranks(client: ArcticRLClient) -> int:
+    """How many sequences the training job takes at once; each of its ranks needs at least one."""
+    (training,) = (sub for sub in client.config.to_cortex() if sub["job_type"] == "training")
+    settings = training["training_config"]
+    return max(1, settings["n_gpus"] // (settings.get("sp_size") or 1))
 
 
 def checkpoint_id(saved: dict) -> str:
@@ -466,8 +500,12 @@ def train(
     pad_token_id: int,
     plan: Plan,
     run_dir: Path,
+    ranks: int = 1,
 ) -> dict[str, float]:
-    """Evaluate, then train ``max_steps`` steps; return the last step's metrics."""
+    """Evaluate, then train ``max_steps`` steps; return the last step's metrics.
+
+    ``ranks`` is how many data-parallel ranks the training job has.
+    """
     metrics_log = MetricsLog(run_dir, plan.dataset, config)
     traj_root = run_dir / "trajectories"
 
@@ -497,16 +535,19 @@ def train(
 
         sequences = sequences_for(groups)
         metrics["train/sequences"] = len(sequences)
+        metrics["train/updates"] = 0
         if any(sequence.advantage for sequence in sequences):
             train_start = time.time()
-            kwargs, context = collate(sequences, pad_token_id, max_seq_len=config.max_seq_len, with_rl_context=True)
-            fwd_bwd, optim = train_step(
-                client,
-                kwargs,
-                context=context,
-                learning_rate=config.learning_rate,
-                processing=grpo_processing(len(sequences)),
-            )
+            for batch in minibatches(sequences, ranks):
+                kwargs, context = collate(batch, pad_token_id, max_seq_len=config.max_seq_len, with_rl_context=True)
+                fwd_bwd, optim = train_step(
+                    client,
+                    kwargs,
+                    context=context,
+                    learning_rate=config.learning_rate,
+                    processing=grpo_processing(len(batch)),
+                )
+                metrics["train/updates"] += 1
             client.sync_weights()
             metrics.update(cortex_metrics(fwd_bwd, optim))
             metrics["train/loss"] = float(fwd_bwd["avg_loss"])
@@ -668,7 +709,7 @@ def _train_on_cortex(
         try:
             runner.start()
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-            return train(config, client, runner, pad_token_id, plan, run_dir)
+            return train(config, client, runner, pad_token_id, plan, run_dir, data_parallel_ranks(client))
         finally:
             runner.close()
             proxy.stop()

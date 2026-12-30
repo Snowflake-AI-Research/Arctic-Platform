@@ -19,6 +19,7 @@ from __future__ import annotations
 import concurrent.futures
 import itertools
 import json
+import types
 
 import pytest
 
@@ -56,6 +57,43 @@ def test_tool_output_between_turns_is_not_trained_on():
     (sequence, _) = train.sequences_for([[_graded(1.0, turns), _graded(0.0, turns)]])
     assert sequence.input_ids == [1, 2, 3, 9, 9, 4]
     assert sequence.labels == [IGNORE_INDEX, 3, IGNORE_INDEX, IGNORE_INDEX, 4, IGNORE_INDEX]
+
+
+def test_every_turn_trains_when_the_template_rewrites_the_ones_before_it():
+    # Without thinking, Qwen3's template drops the empty think block from earlier turns, so no prompt continues the last.
+    turns = [_episode([1, 2, 7], [3]), _episode([1, 2, 3, 9, 7], [4])]
+    first, second, *_ = train.sequences_for([[_graded(1.0, turns), _graded(0.0, turns)]])
+    assert (first.input_ids, second.input_ids) == ([1, 2, 7, 3], [1, 2, 3, 9, 7, 4])
+    assert [label for label in first.labels + second.labels if label != IGNORE_INDEX] == [3, 4]
+    assert (first.advantage, second.advantage) == (0.5, 0.5)
+
+
+def _sequence(length, advantage=1.0):
+    return train.TrainSequence(list(range(length)), [IGNORE_INDEX] * (length - 1) + [1], advantage)
+
+
+def test_a_step_over_the_response_cap_becomes_several_updates(monkeypatch):
+    sequences = [_sequence(100, advantage=float(i)) for i in range(7)]
+    assert train.minibatches(sequences, ranks=2) == [sequences]
+    monkeypatch.setattr(train, "_RESPONSE_CAP_BYTES", 3 * 100 * train._RESPONSE_BYTES_PER_TOKEN)
+    batches = train.minibatches(sequences, ranks=2)
+    assert [len(batch) for batch in batches] == [3, 2, 2]
+    assert sorted(s.advantage for batch in batches for s in batch) == [float(i) for i in range(7)]
+
+
+def test_a_batch_smaller_than_the_ranks_is_filled_with_sequences_that_carry_no_loss():
+    ((first, second, *fillers),) = train.minibatches([_sequence(4), _sequence(5)], ranks=4)
+    assert (first.advantage, second.advantage) == (1.0, 1.0)
+    assert len(fillers) == 2
+    assert all(s.advantage == 0.0 and set(s.labels) == {IGNORE_INDEX} for s in fillers)
+
+
+def test_data_parallel_ranks_leave_out_sequence_parallelism():
+    backend = CortexConfig(base_url="http://x")
+    dense = train.build_client_config(train.HubTrainingConfig(training_gpus=2), backend)
+    assert train.data_parallel_ranks(types.SimpleNamespace(config=dense)) == 2
+    moe = train.build_client_config(train.HubTrainingConfig(), backend, _catalog_job())
+    assert train.data_parallel_ranks(types.SimpleNamespace(config=moe)) == 1
 
 
 def test_equal_groups_train_with_no_advantage_and_masked_rollouts_add_no_sequence():
