@@ -1078,6 +1078,63 @@ class TestCortexSharedHelper:
         assert out["kwargs"]["input_ids"] is ids
         assert out["kwargs"]["attention_mask"] is attn
 
+    def test_skyrl_scored_tokens_move_to_the_column_that_predicts_them(self):
+        """Column t scores input_ids[t + 1]. SkyRL marks the scored token itself, so its mask and advantages
+        move one column earlier; a caller already in that frame, like Tinker, is sent as it is."""
+        import torch
+
+        from arctic_platform.integrations._cortex_shared import to_cortex_fwd_bwd_payload
+
+        def batch():
+            return {
+                "batch": {
+                    "input_ids": torch.tensor([[1, 2, 3, 4], [0, 9, 7, 8]]),
+                    "attention_mask": torch.tensor([[1, 1, 1, 1], [0, 1, 1, 1]]),
+                    "advantages": torch.tensor([[0.0, 0.0, 0.5, 0.5], [0.0, 0.0, -0.25, -0.25]]),
+                    "response_mask": torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]]),
+                },
+                "meta": {},
+            }
+
+        out = to_cortex_fwd_bwd_payload(batch(), marks_scored_tokens=True)
+        ids, mask, adv = out["kwargs"]["input_ids"], out["context"]["loss_mask"], out["context"]["advantages"]
+        assert ids.tolist() == [[1, 2, 3, 4], [9, 7, 8, 0]]
+        assert mask.tolist() == [[False, True, True, False], [True, True, False, False]]
+        assert ids[0][1:][mask[0][:-1]].tolist() == [3, 4]
+        assert ids[1][1:][mask[1][:-1]].tolist() == [7, 8]
+        assert adv.tolist() == [[0.0, 0.5, 0.5, 0.0], [-0.25, -0.25, 0.0, 0.0]]
+
+        unshifted = to_cortex_fwd_bwd_payload(batch())["context"]["loss_mask"]
+        assert unshifted.tolist() == [[False, False, True, True], [False, True, True, False]]
+
+    @pytest.mark.asyncio
+    async def test_skyrl_dispatch_sends_scored_tokens_in_cortex_frame(self):
+        import torch
+
+        from arctic_platform.integrations._cortex_dispatch import _CortexClientShim
+
+        sent = {}
+
+        class _Client:
+            async def fwd_bwd(self, payload):
+                sent.update(payload)
+                return {}
+
+        dispatch = _CortexClientShim.__new__(_CortexClientShim)
+        dispatch._client = _Client()
+        await dispatch.fwd_bwd(
+            {
+                "batch": {
+                    "input_ids": torch.tensor([[1, 2, 3, 4]]),
+                    "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+                    "advantages": torch.tensor([[0.0, 0.0, 1.0, 1.0]]),
+                    "response_mask": torch.tensor([[0, 0, 1, 1]]),
+                },
+                "meta": {},
+            }
+        )
+        assert sent["context"]["loss_mask"].tolist() == [[False, True, True, False]]
+
     def test_processing_matches_jae_cookbook_contract(self):
         """The wire contract mirrors ``cortex-client/recipes/rl_loop.py``:
         loss_agg_mode / entropy_coeff / eps_clip explicit, no dp_size."""
