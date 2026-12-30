@@ -23,7 +23,7 @@ ct train-report ~/harbor-hub-runs/<run>
 
 Each step runs `group_size` rollouts of each of `groups_per_batch` tasks, one Hub job per task, and trains a LoRA adapter on the rollouts' tokens with Cortex's GRPO loss, weighting each rollout by its reward minus the mean of its task's group. `"num_eval_tasks": 96` holds 96 tasks of the dataset out of training and evaluates on them before the first step, every `eval_every` steps, and after the last. With `"max_steps": 0`, a run only evaluates the model, which shows whether a dataset is neither too hard nor too easy for it before you train.
 
-To stop a run, press Ctrl-C or `kill <pid>` (the pid is in the run directory). It cancels its Hub jobs and its Cortex job on the way out. A run killed with `kill -9` can't: its Cortex job keeps its GPUs until you run `ct cancel <job id>` with the job `ct train-report` names, or until Cortex reclaims it after 30 idle minutes.
+To stop a run, press Ctrl-C or `kill <pid>` (the pid is in the run directory). It cancels its Hub jobs and its Cortex job on the way out. A run killed with `kill -9` can't: its Cortex job keeps its GPUs until you run `ct cancel <job id>` with the job `ct train-report` names, or until Cortex reclaims it after `idle_timeout_minutes` (120) without a call.
 
 Without the Cortex Training CLI, install this repository with `pip install -e '.[harbor-hub]'`, export `ARCTIC_CORTEX_HOST`, `ARCTIC_CORTEX_DATABASE`, `ARCTIC_CORTEX_SCHEMA`, and `ARCTIC_CORTEX_PAT`, and run `python -m arctic_platform.integrations.harbor.training` with the same `--harbor-hub-dataset`, `--config`, `--check`, and `--run-dir` arguments; `python -m arctic_platform.integrations.harbor.report <run directory>` prints the report.
 
@@ -123,6 +123,7 @@ Set any of these in the config file; `ct train --check` prints all of them with 
 | `enable_thinking` | `false` | Qwen's thinking mode |
 | `max_tokens` / `max_seq_len` | `4096` / `32768` | Tokens per model call / per rollout |
 | `training_gpus` / `sampling_gpus` | `2` / `4` | |
+| `idle_timeout_minutes` | `120` | How long Cortex keeps the job without a call, such as while Hub queues rollouts |
 | `eval_every` / `eval_group_size` | `5` / `2` | Held-out tasks are the same on every run, whatever `seed` |
 | `seed` | `0` | Order of the training tasks |
 | `save_every` | `10` | Steps between Cortex checkpoints; the last step always saves |

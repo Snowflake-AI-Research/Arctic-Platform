@@ -189,6 +189,20 @@ def test_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
     assert training["load_optimizer_states"] is False
 
 
+def test_the_cortex_job_outlasts_a_hub_queue_unless_the_connection_says_otherwise(monkeypatch):
+    planned = []
+    monkeypatch.setattr(train, "plan", lambda dataset, config, backend: planned.append(backend) or _Plan())
+    config = train.HubTrainingConfig(idle_timeout_minutes=90)
+    train.run("org/data", config, CortexConfig(base_url="http://localhost:1"), check=True)
+    train.run("org/data", config, CortexConfig(base_url="http://localhost:1", idle_timeout_seconds=600), check=True)
+    assert [backend.idle_timeout_seconds for backend in planned] == [5400, 600]
+
+
+class _Plan:
+    def summary(self, config):
+        return {}
+
+
 def test_lora_settings_compare_as_cortex_reports_a_job_s_adapter():
     # A start_from checkpoint is refused unless its job's peft_config matches these.
     assert train.HubTrainingConfig().lora == (32, "all-linear")

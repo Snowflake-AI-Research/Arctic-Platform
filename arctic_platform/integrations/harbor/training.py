@@ -133,6 +133,9 @@ class HubTrainingConfig(BaseModel):
     learning_rate: float = Field(5e-5, gt=0)
     training_gpus: int = Field(2, ge=1)
     sampling_gpus: int = Field(4, ge=1)
+    # Cortex reclaims a job after this long without a call, which is all the time Hub can queue rollouts without
+    # sampling, and how long a driver killed with `kill -9` leaves its GPUs held.
+    idle_timeout_minutes: int = Field(120, ge=5, le=10080)
 
     groups_per_batch: int = Field(8, ge=1)
     # Each rollout is scored against its group's mean, so a group needs two.
@@ -564,6 +567,8 @@ def run(
     if backend.job_comment is None:
         # The comment is how people sharing a Cortex schema tell whose job is whose.
         backend = backend.model_copy(update={"job_comment": f"harbor hub {dataset} {config.model_name}"})
+    if backend.idle_timeout_seconds is None:
+        backend = backend.model_copy(update={"idle_timeout_seconds": config.idle_timeout_minutes * 60})
     the_plan = plan(dataset, config, backend)
     if check:
         return the_plan.summary(config)
