@@ -70,6 +70,13 @@ API_VERSION = "2026-12-07.websocket-trial-summary-relay-url"
 DEFAULT_HUB_AGENT = "pi"
 # The API each agent calls its model with; the rest use chat completions. The proxy serves all three.
 MODEL_API_FORMATS = {"claude-code": "anthropic_messages", "codex": "openai_responses"}
+# What each agent that can limit its turns calls the limit. Hub starts the sandbox before it refuses an option that an
+# agent doesn't have, so the others, such as codex, are sent none.
+TURN_LIMITS = {
+    **dict.fromkeys(("pi", "terminus-2", "claude-code", "goose", "grok-build", "hermes", "vibe"), "max_turns"),
+    **dict.fromkeys(("openhands", "openhands-sdk"), "max_iterations"),
+    "trae-agent": "max_steps",
+}
 TERMINAL_STATES = frozenset({"finished", "cancelled"})
 
 # Hub gives each API key 600 request tokens a minute: 10 per job submit, 1 per other call.
@@ -161,6 +168,8 @@ class HubSettings:
     # Hub's relay refuses a session's model calls with 429 once about 130 are pending, and the agent then gives up,
     # so the rollout scores 0 without the policy having answered. None admits every job at once.
     max_concurrent_rollouts: int | None = 64
+    # Tokens the policy's context holds, for agents that must be told.
+    context_window: int | None = None
 
     def __post_init__(self) -> None:
         if ":" in self.agent:
@@ -168,6 +177,16 @@ class HubSettings:
                 f"HARBOR_AGENT={self.agent!r} is a Python import path. Harbor Hub runs only its registered "
                 f"agents, such as {DEFAULT_HUB_AGENT}, terminus-2, or mini-swe-agent."
             )
+
+
+def _agent_options(settings: HubSettings) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    if settings.agent in TURN_LIMITS:
+        options[TURN_LIMITS[settings.agent]] = settings.max_turns
+    if settings.agent == "mini-swe-agent" and settings.context_window:
+        # It looks a model's context up in LiteLLM's list, and stops before its first call if the model isn't there.
+        options["config"] = dict(model=dict(context_window=settings.context_window))
+    return options
 
 
 def job_config(settings: HubSettings, task: str, n: int, ref: str | None = None) -> dict[str, Any]:
@@ -187,7 +206,7 @@ def job_config(settings: HubSettings, task: str, n: int, ref: str | None = None)
                 model_name=settings.model_name,
                 model_api_format=MODEL_API_FORMATS.get(settings.agent, "openai_chat_completions"),
                 skip_model_parsing=True,
-                kwargs=dict(max_turns=settings.max_turns),
+                kwargs=_agent_options(settings),
             )
         ],
         n_attempts=n,
@@ -390,7 +409,12 @@ async def preflight(settings: HubSettings, tasks: list[tuple[str, str | None]], 
     if problems:
         raise HubError(" ".join(problems))
     where = f"organization {settings.organization}" if settings.organization else "your personal workspace"
-    return f"Harbor Hub accepts {settings.agent} rollouts of {len(names)} tasks in {where}."
+    accepted = f"Harbor Hub accepts {settings.agent} rollouts of {len(names)} tasks in {where}."
+    if settings.agent not in TURN_LIMITS:
+        accepted += (
+            f" {settings.agent} has no turn limit, so max_turns is ignored: only the task's timeout ends a rollout."
+        )
+    return accepted
 
 
 def _forwarded(headers: list) -> list[tuple[str, str]]:

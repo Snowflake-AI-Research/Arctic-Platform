@@ -123,10 +123,10 @@ class HubTrainingConfig(BaseModel):
     # the rest of the held-out set stays the same.
     exclude_tasks: list[str] = []
 
-    # The Hub agent, which must call the OpenAI Chat Completions API, and the Hub organization billed (default: your
-    # personal workspace).
+    # The Hub agent, and the Hub organization billed (default: your personal workspace).
     harbor_agent: str = "pi"
     harbor_organization: str | None = None
+    # Ignored for agents that have no turn limit, such as codex.
     max_turns: int = Field(10, ge=1)
     # Scales each task's agent timeout, which is usually set for a fast API model.
     agent_timeout_multiplier: float = Field(2.0, gt=0)
@@ -667,6 +667,7 @@ def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan
         max_turns=config.max_turns,
         agent_timeout_multiplier=config.agent_timeout_multiplier,
         max_concurrent_rollouts=config.max_concurrent_rollouts,
+        context_window=config.max_seq_len,
     )
     try:
         tasks = asyncio.run(dataset_tasks(dataset))

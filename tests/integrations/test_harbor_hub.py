@@ -592,6 +592,21 @@ def test_job_config_matches_the_hub_wire_format():
     )
 
 
+@pytest.mark.parametrize(
+    "agent, kwargs",
+    [
+        ("claude-code", dict(max_turns=4)),
+        ("openhands", dict(max_iterations=4)),
+        ("codex", {}),
+        ("mini-swe-agent", dict(config=dict(model=dict(context_window=32768)))),
+    ],
+)
+def test_an_agent_is_sent_only_the_options_it_has(agent, kwargs):
+    settings = HubSettings(model_name="m", agent=agent, max_turns=4, context_window=32768)
+    (sent,) = job_config(settings, "org/task", 1)["agents"]
+    assert sent["kwargs"] == kwargs
+
+
 def test_jobs_wait_for_room_under_the_rollout_cap():
     slots, running, seen = _Slots(8), [0], []
 
