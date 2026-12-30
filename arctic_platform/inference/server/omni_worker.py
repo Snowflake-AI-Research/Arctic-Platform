@@ -719,6 +719,9 @@ class OmniInferenceWorker:
             raise RuntimeError("OmniInferenceWorker is already initialized")
         for key, value in (extra_env or {}).items():
             os.environ[key] = str(value)
+        # transformers otherwise swaps text-encoder modules for kernels it downloads from the Hub as it loads them,
+        # which fails on a host without Hub access. The engine's processes inherit this; extra_env can turn it on.
+        os.environ.setdefault("USE_HUB_KERNELS", "NO")
         self._model_id = model_id
         self._limits = OmniGenerationLimits(**(engine_kwargs.get("generation_limits") or {}))
         model = engine_kwargs["model"]
