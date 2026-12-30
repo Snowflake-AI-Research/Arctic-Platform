@@ -19,11 +19,14 @@ from __future__ import annotations
 import concurrent.futures
 import itertools
 import json
+import types
 
 import pytest
 
 from arctic_platform.client import CortexConfig
+from arctic_platform.client.base import _resolve_weight_format
 from arctic_platform.client.training_loop import IGNORE_INDEX
+from arctic_platform.client.transports.cortex import CortexTransport
 from arctic_platform.integrations.harbor import training as train
 from arctic_platform.integrations.harbor.hub import HubError
 from arctic_platform.integrations.harbor.hub import HubRollout
@@ -54,6 +57,97 @@ def test_tool_output_between_turns_is_not_trained_on():
     (sequence, _) = train.sequences_for([[_graded(1.0, turns), _graded(0.0, turns)]])
     assert sequence.input_ids == [1, 2, 3, 9, 9, 4]
     assert sequence.labels == [IGNORE_INDEX, 3, IGNORE_INDEX, IGNORE_INDEX, 4, IGNORE_INDEX]
+
+
+def test_every_turn_trains_when_the_template_rewrites_the_ones_before_it():
+    # Without thinking, Qwen3's template drops the empty think block from earlier turns, so no prompt continues the last.
+    turns = [_episode([1, 2, 7], [3]), _episode([1, 2, 3, 9, 7], [4])]
+    first, second, *_ = train.sequences_for([[_graded(1.0, turns), _graded(0.0, turns)]])
+    assert (first.input_ids, second.input_ids) == ([1, 2, 7, 3], [1, 2, 3, 9, 7, 4])
+    assert [label for label in first.labels + second.labels if label != IGNORE_INDEX] == [3, 4]
+    assert (first.advantage, second.advantage) == (0.5, 0.5)
+
+
+def _sequence(length, advantage=1.0):
+    return train.TrainSequence(list(range(length)), [IGNORE_INDEX] * (length - 1) + [1], advantage)
+
+
+def test_a_step_over_the_response_cap_becomes_several_updates(monkeypatch):
+    sequences = [_sequence(100, advantage=float(i)) for i in range(7)]
+    assert train.minibatches(sequences, ranks=2) == [sequences]
+    monkeypatch.setattr(train, "_RESPONSE_CAP_BYTES", 3 * 100 * train._RESPONSE_BYTES_PER_TOKEN)
+    batches = train.minibatches(sequences, ranks=2)
+    assert [len(batch) for batch in batches] == [3, 2, 2]
+    assert sorted(s.advantage for batch in batches for s in batch) == [float(i) for i in range(7)]
+
+
+def test_a_batch_smaller_than_the_ranks_is_filled_with_sequences_that_carry_no_loss():
+    ((first, second, *fillers),) = train.minibatches([_sequence(4), _sequence(5)], ranks=4)
+    assert (first.advantage, second.advantage) == (1.0, 1.0)
+    assert len(fillers) == 2
+    assert all(s.advantage == 0.0 and set(s.labels) == {IGNORE_INDEX} for s in fillers)
+
+
+def test_data_parallel_ranks_leave_out_sequence_parallelism():
+    backend = CortexConfig(base_url="http://x")
+    dense = train.build_client_config(train.HubTrainingConfig(training_gpus=2), backend)
+    assert train.data_parallel_ranks(types.SimpleNamespace(config=dense)) == 2
+    moe = train.build_client_config(train.HubTrainingConfig(), backend, _catalog_job())
+    assert train.data_parallel_ranks(types.SimpleNamespace(config=moe)) == 1
+
+
+class _ReplayClient:
+    """Records what a router-replay job is sent."""
+
+    def __init__(self, router_replay):
+        job = _catalog_job()
+        job["sub_job_configs"][0]["training_config"]["router_replay"] = router_replay
+        self.config = types.SimpleNamespace(to_cortex=lambda: job["sub_job_configs"])
+        self.jobs = types.SimpleNamespace(sampling="j:sampling:0")
+        self.sent = []
+
+    def bootstrap_router_replay(self, max_cache_bytes):
+        self.sent.append(("bootstrap", max_cache_bytes))
+
+    def router_replay_discard(self, sample_ids):
+        self.sent.append(("discard", sample_ids))
+
+    def fwd_bwd(self, batch, *, processing, router_replay):
+        self.sent.append(("fwd_bwd", batch.get("rr_sample_ids"), router_replay))
+        return {}
+
+    def step(self, *, learning_rate):
+        return {}
+
+
+def test_an_moe_job_trains_each_sequence_with_the_routing_it_was_sampled_with():
+    client = _ReplayClient(dict(enabled=True, max_cache_bytes=5))
+    replay = train.RouterReplay(client, tokenizer=None)
+    params, first = replay.tag(dict(max_tokens=4))
+    assert params == dict(max_tokens=4, dss_sample_id=first)
+    (_, last), (_, unused) = replay.tag({}), replay.tag({})
+    turns = [_episode([1, 2], [3]), _episode([1, 2, 3, 9], [4], extended=True)]
+    turns[0].sample_id, turns[1].sample_id = first, last
+    sequence, _ = train.sequences_for([[_graded(1.0, turns), _graded(0.0, turns)]])
+    # The last call was prompted with every token before it, so its routing is the sequence's.
+    assert sequence.sample_id == last
+    train.train_step(client, {}, sample_ids=replay.sample_ids([sequence]))
+    replay.discard_unused()
+    replay.discard_unused()
+    assert client.sent == [
+        ("bootstrap", 5),
+        ("fwd_bwd", [last], dict(sampling_job_id="j:sampling:0")),
+        ("discard", sorted([first, unused])),
+    ]
+
+
+def test_a_dense_job_has_no_router_replay():
+    client = _ReplayClient(None)
+    replay = train.RouterReplay(client, tokenizer=None)
+    assert replay.tag(dict(max_tokens=4)) == (dict(max_tokens=4), None)
+    train.train_step(client, {}, sample_ids=replay.sample_ids([_sequence(3)]))
+    replay.discard_unused()
+    assert client.sent == [("fwd_bwd", None, None)]
 
 
 def test_equal_groups_train_with_no_advantage_and_masked_rollouts_add_no_sequence():
@@ -189,6 +283,47 @@ def test_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
     assert training["load_optimizer_states"] is False
 
 
+def _catalog_job():
+    """A model catalog job: fields the client config has no setting for, and the hardware to run on."""
+    training = dict(n_gpus=8, max_seq_len=65536, sp_size=8, ep_size=4, peft_config=dict(r=32))
+    return dict(
+        hardware="H200",
+        sub_job_configs=[
+            dict(job_type="training", model_name="org/moe", training_config=training),
+            dict(job_type="sampling", model_name="org/moe", inference_config=dict(n_gpus=8, max_seq_len=65536)),
+        ],
+    )
+
+
+def test_a_catalog_job_is_created_as_it_is(monkeypatch):
+    job = _catalog_job()
+    config = train.HubTrainingConfig(model_name="org/moe", training_gpus=8, sampling_gpus=8, max_seq_len=65536)
+    client_config = train.build_client_config(config, CortexConfig(base_url="http://x", job_comment="me"), job)
+    sent = []
+    transport = CortexTransport(client_config.backend)
+    monkeypatch.setattr(transport, "call", lambda request: sent.append(request.body) or dict(job_id="j"))
+    transport.start(client_config)
+    assert sent == [dict(job, comment="me")]
+
+
+def test_a_catalog_job_syncs_its_adapter_or_its_full_weights():
+    # Cortex refuses to sync a LoRA job's weights in the full-weights format, and stops the sampler.
+    backend, job = CortexConfig(base_url="http://x"), _catalog_job()
+    client = train.build_client_config(train.HubTrainingConfig(), backend, job)
+    assert _resolve_weight_format(client, None) == "lora"
+    del job["sub_job_configs"][0]["training_config"]["peft_config"]
+    client = train.build_client_config(train.HubTrainingConfig(lora_rank=0), backend, job)
+    assert _resolve_weight_format(client, None) is None
+
+
+def test_a_catalog_job_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
+    job = _catalog_job()
+    config = train.HubTrainingConfig(start_from=train.Checkpoint(job="j", checkpoint="cp_1"))
+    (training, _) = train.build_client_config(config, CortexConfig(base_url="http://x"), job).to_cortex()
+    assert training["training_config"]["load_optimizer_states"] is False
+    assert job == _catalog_job()
+
+
 def test_the_cortex_job_outlasts_a_hub_queue_unless_the_connection_says_otherwise(monkeypatch):
     planned = []
     monkeypatch.setattr(train, "plan", lambda dataset, config, backend: planned.append(backend) or _Plan())
@@ -207,4 +342,6 @@ def test_lora_settings_compare_as_cortex_reports_a_job_s_adapter():
     # A start_from checkpoint is refused unless its job's peft_config matches these.
     assert train.HubTrainingConfig().lora == (32, "all-linear")
     assert train.HubTrainingConfig(lora_rank=8, lora_target_modules="q_proj,v_proj").lora == (8, ["q_proj", "v_proj"])
+    assert train.HubTrainingConfig(lora_target_modules="q_proj").lora == (32, ["q_proj"])
+    assert train.HubTrainingConfig(lora_target_modules=r".*\.(q_a|kv)_proj$").lora == (32, r".*\.(q_a|kv)_proj$")
     assert train.HubTrainingConfig(lora_rank=0).lora == (0, None)

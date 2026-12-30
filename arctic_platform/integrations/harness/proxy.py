@@ -289,6 +289,7 @@ class ChatCompletionsProxy:
                     params,
                     extended,
                     _numeric_logprobs(result.get("logprobs"), len(response_ids)),
+                    result.get("sample_id"),
                 )
         finish_reason = result.get("finish_reason") or "stop"
         if len(tool_calls) > 0 and finish_reason == "stop":

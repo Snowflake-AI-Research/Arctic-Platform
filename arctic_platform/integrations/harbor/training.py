@@ -34,6 +34,7 @@ import asyncio
 import difflib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -41,8 +42,11 @@ import signal
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -58,6 +62,7 @@ from arctic_platform.client import ArcticClientConfig
 from arctic_platform.client import ArcticRLClient
 from arctic_platform.client import AsyncArcticRLClient
 from arctic_platform.client import CortexConfig
+from arctic_platform.client.training_loop import IGNORE_INDEX
 from arctic_platform.client.training_loop import TrainSequence
 from arctic_platform.client.training_loop import client_config
 from arctic_platform.client.training_loop import collate
@@ -72,7 +77,8 @@ from arctic_platform.integrations.harbor.hub import HubSettings
 from arctic_platform.integrations.harbor.hub import dataset_tasks
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import save_rollout
-from arctic_platform.integrations.harness.episodes import training_sequences
+from arctic_platform.integrations.harness.episodes import sequence_from_chain
+from arctic_platform.integrations.harness.episodes import split_chains
 from arctic_platform.integrations.harness.generator import Grade
 from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
 
@@ -85,9 +91,12 @@ GradedGroup = list[tuple[HubRollout, Grade]]
 # provisioning the GPUs and running the step.
 _RESPONSE_BYTES_PER_TOKEN = 18
 _RESPONSE_CAP_BYTES = 128 * 1024 * 1024
+# Placing a job's GPUs can take most of an hour when the pool is busy.
+_JOB_READY_TIMEOUT_S = 3600.0
 # Waits before rerunning a step Hub graded none of, as in an outage longer than Hub's own request retries.
 _STEP_RETRY_DELAYS_S = (60.0, 300.0)
 # A save's result names its checkpoint only inside the stage path.
+_MODULE_NAMES = re.compile(r"[\w.]+(,[\w.]+)*")
 _CHECKPOINT_ID = re.compile(r"/checkpoints/(cp_[0-9a-fA-F-]+)/")
 
 
@@ -127,7 +136,7 @@ class HubTrainingConfig(BaseModel):
     # Start from these weights instead of model_name's: a run directory (its last checkpoint) or a job's checkpoint.
     # The optimizer starts fresh.
     start_from: str | Checkpoint | None = None
-    # 0 trains the full weights. Targets are all-linear or comma-separated module names.
+    # 0 trains the full weights. Targets are all-linear, comma-separated module names, or a pattern.
     lora_rank: int = Field(32, ge=0)
     lora_target_modules: str = "all-linear"
     learning_rate: float = Field(5e-5, gt=0)
@@ -161,7 +170,8 @@ class HubTrainingConfig(BaseModel):
         if self.lora_rank == 0:
             return 0, None
         targets = self.lora_target_modules
-        return self.lora_rank, targets if targets == "all-linear" else targets.split(",")
+        names_modules = targets != "all-linear" and _MODULE_NAMES.fullmatch(targets)
+        return self.lora_rank, targets.split(",") if names_modules else targets
 
     @model_validator(mode="after")
     def _refuse_what_would_fail_on_the_gpus(self) -> HubTrainingConfig:
@@ -242,7 +252,12 @@ def batches(tasks: list[Task], size: int, seed: int) -> Iterator[list[Task]]:
 
 
 def sequences_for(groups: list[GradedGroup]) -> list[TrainSequence]:
-    """One sequence per rollout, with its reward minus its group's mean as the advantage.
+    """The sequences a step trains on, each with its rollout's reward minus its group's mean as the advantage.
+
+    A rollout is one sequence as long as each model call's prompt continues the
+    last. A chat template that rewrites earlier turns, as Qwen3's does without
+    thinking, starts another one, so every turn trains on the prompt it was
+    sampled from.
 
     Rollouts of a group with equal rewards are kept at advantage 0: the loss
     averages over the step's tokens, so dropping them would scale the update
@@ -256,10 +271,32 @@ def sequences_for(groups: list[GradedGroup]) -> list[TrainSequence]:
         for rollout, grade in group:
             if grade.exhausted:
                 continue
-            for prompt, response, mask in training_sequences(rollout.episodes, step_wise=False):
+            for chain in split_chains(rollout.episodes):
+                prompt, response, mask = sequence_from_chain(chain)
                 if any(mask):
-                    sequences.append(sequence_from_rollout(prompt, response, grade.reward - mean, loss_mask=mask))
+                    sequence = sequence_from_rollout(prompt, response, grade.reward - mean, loss_mask=mask)
+                    # The last call's prompt and response are the whole sequence, so its routing covers every token.
+                    sequences.append(replace(sequence, sample_id=chain[-1].sample_id))
     return sequences
+
+
+def minibatches(sequences: list[TrainSequence], ranks: int) -> list[list[TrainSequence]]:
+    """``sequences`` in as few batches as Cortex's response cap allows, each with a sequence for every rank.
+
+    One batch, unless rollouts split into many sequences. A batch with fewer
+    sequences than data-parallel ranks is filled with copies that carry no loss.
+    """
+    width = max(len(sequence.input_ids) for sequence in sequences)
+    limit = max(1, _RESPONSE_CAP_BYTES // (width * _RESPONSE_BYTES_PER_TOKEN))
+    count = math.ceil(len(sequences) / limit)
+    if count > 1:
+        # Neighbors come from one rollout; a shuffle gives each batch a mix of tasks.
+        sequences = random.Random(0).sample(sequences, len(sequences))
+    batches = [sequences[index::count] for index in range(count)]
+    for batch in batches:
+        filler = replace(batch[0], labels=[IGNORE_INDEX] * len(batch[0].labels), advantage=0.0)
+        batch.extend([filler] * (ranks - len(batch)))
+    return batches
 
 
 def grpo_processing(global_batch_size: int) -> dict:
@@ -292,7 +329,24 @@ def cortex_metrics(*results: dict) -> dict[str, float]:
     }
 
 
-def build_client_config(config: HubTrainingConfig, backend: CortexConfig) -> ArcticClientConfig:
+def build_client_config(
+    config: HubTrainingConfig, backend: CortexConfig, job: dict[str, Any] | None = None
+) -> ArcticClientConfig:
+    """The client of a run's Cortex job: ``job`` as it is, or one with the settings Qwen3.5's dense models train with."""
+    if job is not None:
+        job = deepcopy(job)
+        if config.start_from is not None:
+            for sub_job in job["sub_job_configs"]:
+                if sub_job["job_type"] == "training":
+                    sub_job["training_config"]["load_optimizer_states"] = False
+        return ArcticClientConfig(
+            model_name=config.model_name,
+            max_seq_len=config.max_seq_len,
+            training_gpus=config.training_gpus,
+            sampling_gpus=config.sampling_gpus,
+            backend=backend.model_copy(update={"job_ready_timeout": _JOB_READY_TIMEOUT_S}),
+            cortex_job=job,
+        )
     rank, targets = config.lora
     worker: dict[str, Any] = {"attn_implementation": "flash_attention_3", "enable_gradient_checkpointing": True}
     if config.start_from is not None:
@@ -323,6 +377,57 @@ def build_client_config(config: HubTrainingConfig, backend: CortexConfig) -> Arc
         },
         ds_worker_config=worker,
     )
+
+
+def data_parallel_ranks(client: ArcticRLClient) -> int:
+    """How many sequences the training job takes at once; each of its ranks needs at least one."""
+    (training,) = (sub for sub in client.config.to_cortex() if sub["job_type"] == "training")
+    settings = training["training_config"]
+    return max(1, settings["n_gpus"] // (settings.get("sp_size") or 1))
+
+
+class RouterReplay:
+    """Trains an MoE model with the expert routing its rollouts were sampled with.
+
+    The sampler keeps each generate call's routing under an id until a training
+    batch uses it, so ids no batch used are discarded after every step.
+    """
+
+    def __init__(self, client: ArcticRLClient, tokenizer: Any) -> None:
+        self._client = client
+        self._tokenizer = tokenizer
+        self._held: set[str] = set()
+        (training,) = (sub for sub in client.config.to_cortex() if sub["job_type"] == "training")
+        settings = training["training_config"].get("router_replay") or {}
+        self.enabled = bool(settings.get("enabled"))
+        if self.enabled:
+            client.bootstrap_router_replay(settings.get("max_cache_bytes"))
+
+    def tag(self, sampling_params: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """``sampling_params`` that file the call's routing under a new id, and the id."""
+        if not self.enabled:
+            return sampling_params, None
+        sample_id = uuid.uuid4().hex
+        self._held.add(sample_id)
+        params = dict(sampling_params, dss_sample_id=sample_id)
+        stops = params.get("stop") or []
+        if stops := [stops] if isinstance(stops, str) else stops:
+            params["dss_stop_token_sequences"] = [
+                self._tokenizer.encode(stop, add_special_tokens=False) for stop in stops
+            ]
+        return params, sample_id
+
+    def sample_ids(self, batch: list[TrainSequence]) -> list[str] | None:
+        if not self.enabled:
+            return None
+        ids = [str(sequence.sample_id) for sequence in batch]
+        self._held.difference_update(ids)
+        return ids
+
+    def discard_unused(self) -> None:
+        held, self._held = sorted(self._held), set()
+        if held:
+            self._client.router_replay_discard(held)
 
 
 def checkpoint_id(saved: dict) -> str:
@@ -444,8 +549,13 @@ def train(
     pad_token_id: int,
     plan: Plan,
     run_dir: Path,
+    ranks: int = 1,
+    replay: RouterReplay | None = None,
 ) -> dict[str, float]:
-    """Evaluate, then train ``max_steps`` steps; return the last step's metrics."""
+    """Evaluate, then train ``max_steps`` steps; return the last step's metrics.
+
+    ``ranks`` is how many data-parallel ranks the training job has.
+    """
     metrics_log = MetricsLog(run_dir, plan.dataset, config)
     traj_root = run_dir / "trajectories"
 
@@ -475,16 +585,20 @@ def train(
 
         sequences = sequences_for(groups)
         metrics["train/sequences"] = len(sequences)
+        metrics["train/updates"] = 0
         if any(sequence.advantage for sequence in sequences):
             train_start = time.time()
-            kwargs, context = collate(sequences, pad_token_id, max_seq_len=config.max_seq_len, with_rl_context=True)
-            fwd_bwd, optim = train_step(
-                client,
-                kwargs,
-                context=context,
-                learning_rate=config.learning_rate,
-                processing=grpo_processing(len(sequences)),
-            )
+            for batch in minibatches(sequences, ranks):
+                kwargs, context = collate(batch, pad_token_id, max_seq_len=config.max_seq_len, with_rl_context=True)
+                fwd_bwd, optim = train_step(
+                    client,
+                    kwargs,
+                    context=context,
+                    learning_rate=config.learning_rate,
+                    processing=grpo_processing(len(batch)),
+                    sample_ids=replay.sample_ids(batch) if replay else None,
+                )
+                metrics["train/updates"] += 1
             client.sync_weights()
             metrics.update(cortex_metrics(fwd_bwd, optim))
             metrics["train/loss"] = float(fwd_bwd["avg_loss"])
@@ -492,6 +606,8 @@ def train(
         else:
             logger.warning("Step %d: every group's rewards were equal, so there is nothing to train on", step)
 
+        if replay:
+            replay.discard_unused()
         if (config.save_every and step % config.save_every == 0) or step == config.max_steps:
             line = Checkpoint(job=client.transport.job_id, checkpoint=checkpoint_id(client.save_checkpoint()))
             with (run_dir / "checkpoints.jsonl").open("a", encoding="utf-8") as file:
@@ -555,8 +671,13 @@ def run(
     run_dir: Path | None = None,
     *,
     check: bool = False,
+    job: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Train on ``dataset``, or with ``check`` only plan the run; return a summary.
+
+    ``job`` is the Cortex job to create, which ``ct train`` takes from the model
+    catalog; ``config`` must agree with it. Without one, the job has settings
+    that suit Qwen3.5's dense models.
 
     Everything that can be checked without GPUs is checked first, and a mistake
     raises ValueError. The run writes its settings, log, metrics, checkpoints,
@@ -595,8 +716,11 @@ def run(
             len(the_plan.eval_tasks),
             run_dir,
         )
-        last = _train_on_cortex(config, backend, the_plan, run_dir)
+        last = _train_on_cortex(config, backend, the_plan, run_dir, job)
         return dict(the_plan.summary(config), run_dir=str(run_dir), last_step=last)
+    except Exception:
+        logger.exception("The run stopped. Once the cause is fixed, resume continues it from its last checkpoint")
+        raise
     finally:
         if restore_sigterm is not None:
             signal.signal(signal.SIGTERM, restore_sigterm)
@@ -604,12 +728,14 @@ def run(
         log_file.close()
 
 
-def _train_on_cortex(config: HubTrainingConfig, backend: CortexConfig, plan: Plan, run_dir: Path) -> dict[str, float]:
+def _train_on_cortex(
+    config: HubTrainingConfig, backend: CortexConfig, plan: Plan, run_dir: Path, job: dict[str, Any] | None
+) -> dict[str, float]:
     # Imported late: it takes seconds, and a mistake in the settings should be reported at once.
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-    with running_client(build_client_config(config, backend), ArcticRLClient) as client:
+    with running_client(build_client_config(config, backend, job), ArcticRLClient) as client:
         (run_dir / "cortex_job").write_text(client.transport.job_id, encoding="utf-8")
         if config.start_from is not None:
             start = resolve_start(config.start_from)
@@ -619,9 +745,12 @@ def _train_on_cortex(config: HubTrainingConfig, backend: CortexConfig, plan: Pla
         # The proxy samples on its own event loop, through a second client on the same job.
         sampler = AsyncArcticRLClient(client.reconnect_config())
 
+        replay = RouterReplay(client, tokenizer)
+
         async def generate(prompt_ids: list[int], sampling_params: dict[str, Any], routing_key: str | None) -> dict:
-            (result,) = await sampler.generate([list(prompt_ids)], sampling_params, routing_key)
-            return result
+            params, sample_id = replay.tag(sampling_params)
+            (result,) = await sampler.generate([list(prompt_ids)], params, routing_key)
+            return dict(result, sample_id=sample_id)
 
         proxy = ChatCompletionsProxy(
             generate_fn=generate,
@@ -636,7 +765,7 @@ def _train_on_cortex(config: HubTrainingConfig, backend: CortexConfig, plan: Pla
         try:
             runner.start()
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-            return train(config, client, runner, pad_token_id, plan, run_dir)
+            return train(config, client, runner, pad_token_id, plan, run_dir, data_parallel_ranks(client), replay)
         finally:
             runner.close()
             proxy.stop()

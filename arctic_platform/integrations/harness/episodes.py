@@ -70,6 +70,8 @@ class Episode:
     logprobs: list[float] | None
     sampling_params: dict[str, Any]
     extended: bool
+    # The id the sampler filed this call's expert routing under, for router replay.
+    sample_id: str | None = None
 
 
 @dataclass
@@ -215,6 +217,7 @@ def remember(
     sampling_params: dict[str, Any],
     extended: bool,
     logprobs: list[float] | None,
+    sample_id: str | None = None,
 ) -> Episode:
     """Append the episode and the messages the next request has to replay."""
     episode = Episode(
@@ -223,6 +226,7 @@ def remember(
         logprobs=list(logprobs) if logprobs is not None else None,
         sampling_params=dict(sampling_params),
         extended=extended,
+        sample_id=sample_id,
     )
     session.episodes.append(episode)
     raw = normalize_messages(list(body.get("messages") or []))

@@ -583,6 +583,8 @@ class CortexTransport(Transport):
             self.job_id = _parent_id(reconnect.require_any())
         else:
             body = job_create_payload(client_config.to_cortex(), self.config)
+            if hardware := (client_config.cortex_job or {}).get("hardware"):
+                body["hardware"] = hardware
             self.job_id = self.call(Request("create-job", body=body))["job_id"]
             self._owns_job = True
             self._awaiting_job_visibility = True
