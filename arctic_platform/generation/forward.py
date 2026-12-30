@@ -186,7 +186,7 @@ def vision_positions(
     config._require_resolved()
     frame = torch.arange(frames, dtype=torch.float32)
     if config.fps_modulation and fps is not None and frames > 1:
-        frame = frame / (fps / config.temporal_compression) * (config.base_fps / config.temporal_compression)
+        frame = frame / (fps / config.temporal_compression) * (config.base_fps / config.temporal_compression)  # type: ignore[operator]
     t = (frame + temporal_offset).view(-1, 1, 1).expand(frames, rows, columns)
     h = torch.arange(rows, dtype=torch.float32).view(1, -1, 1).expand(frames, rows, columns)
     w = torch.arange(columns, dtype=torch.float32).view(1, 1, -1).expand(frames, rows, columns)
@@ -227,7 +227,7 @@ def _pack(items: Sequence[dict[str, Any]], p: int, config: GenerationForwardConf
                 frames,
                 rows,
                 columns,
-                temporal_offset=n + config.temporal_modality_margin,
+                temporal_offset=n + config.temporal_modality_margin,  # type: ignore[operator]
                 fps=None if fps is None else float(fps),
                 config=config,
             )

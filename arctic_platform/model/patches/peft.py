@@ -271,6 +271,10 @@ def apply_peft(
     config_class = _resolve_peft_config_class(peft, peft_config)
     supports_exclude = "exclude_modules" in {field.name for field in dataclasses.fields(config_class)}
     peft_config = exclude_vision_encoder(model, peft_config, supports_exclude_modules=supports_exclude)
+    if "_arctic_generation_adapter" in vars(model):
+        # A Diffusers transformer: the job's peft_config names CAUSAL_LM, the one task the weight-sync contract takes,
+        # which PEFT applies only to a model with ``prepare_inputs_for_generation``.
+        peft_config = {**peft_config, "task_type": None}
     config = config_class(**peft_config)
     if model_has_fp8_weights(model):
         model = peft.get_peft_model(model, config, autocast_adapter_dtype=False)

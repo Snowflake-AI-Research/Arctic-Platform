@@ -1636,6 +1636,7 @@ def test_the_policy_sync_names_match_the_extension():
 
     assert omni_worker._POLICY_SYNC_EXTENSION == sampler_sync.EXTENSION_QUALNAME == _EXTENSION
     assert omni_worker._POLICY_SYNC_METHOD == sampler_sync.SYNC_METHOD
+    assert omni_worker._FULL_SYNC_METHOD == sampler_sync.FULL_SYNC_METHOD
 
 
 class _LoRARequest:
@@ -1815,9 +1816,82 @@ def test_a_cosmos3_model_directory_also_gets_the_extension(fake_lora, tmp_path):
     assert fake_lora.instances[0].kwargs["worker_extension_cls"] == _EXTENSION
 
 
+_WAN = {"model_index.json": {"_class_name": "WanPipeline"}}
+_WAN_TI2V = {"model_index.json": {"_class_name": "WanPipeline", "expand_timesteps": True}}
+_QWEN_IMAGE = {"model_index.json": {"_class_name": "QwenImagePipeline"}}
+
+
+@pytest.mark.parametrize("files", [_WAN, _QWEN_IMAGE])
+def test_a_wan_or_qwen_image_model_also_gets_the_extension(fake_lora, tmp_path, files):
+    _sync_worker(_model(tmp_path, "diffusers", **files), lora_peft_config=_LORA)
+    assert fake_lora.instances[0].kwargs["worker_extension_cls"] == _EXTENSION
+
+
+def _full_sync(worker, **kwargs):
+    return _run(worker.sync_weights_broadcast("10.0.0.1", 29500, rank_offset=1, world_size=2, bucket_size=1024, **kwargs))
+
+
+@pytest.mark.parametrize("files", [_WAN, _QWEN_IMAGE])
+def test_a_wan_or_qwen_image_model_without_lora_takes_full_weights(fake_lora, tmp_path, files):
+    worker = _sync_worker(_model(tmp_path, "diffusers", **files))
+    engine = fake_lora.instances[0]
+    assert engine.kwargs["worker_extension_cls"] == _EXTENSION
+    engine.rpc_results = lambda method, args: [[{"status": "engine_ready" if args[5] else "ok", "recv_l2_sq": 2.5}]]
+    assert _full_sync(worker, engine_only=True)["status"] == "engine_ready"
+    assert _full_sync(worker)["recv_l2_sq"] == 2.5
+    assert [call[1]["method"] for call in engine.calls] == ["sync_diffusers_weights_broadcast"] * 2
+    assert engine.calls[1][1]["args"] == ("10.0.0.1", 29500, 1, 2, 1024, False)
+    with pytest.raises(ValueError, match="weight_format='vllm'"):
+        _full_sync(worker, weight_format="hf")
+    with pytest.raises(RuntimeError, match="without a LoRA policy"):
+        _sync(worker)
+
+
+def test_full_weights_are_refused_by_a_lora_sampler_and_by_cosmos3(fake_lora, cosmos3_model, tmp_path):
+    lora = _sync_worker(_model(tmp_path, "wan", **_WAN), lora_peft_config=_LORA)
+    with pytest.raises(RuntimeError, match="serves a LoRA policy"):
+        _full_sync(lora)
+    for kwargs in ({}, {"lora_peft_config": _LORA}):
+        with pytest.raises(RuntimeError, match="takes no full-weight sync"):
+            _full_sync(_sync_worker(cosmos3_model, **kwargs))
+    assert not [call for engine in fake_lora.instances for call in engine.calls if call[0] == "rpc"]
+
+
+@pytest.mark.parametrize("files,size,frames", [(_WAN, (832, 480), 81), (_WAN_TI2V, (1280, 704), 121)])
+def test_a_wan_video_request_gets_wans_defaults(fake_omni, tmp_path, files, size, frames):
+    worker = _sync_worker(_model(tmp_path, "wan", **files))
+    engine = fake_omni.instances[0]
+    _run(worker.generate("a lighthouse", {"output_modality": "video"}))
+    sent = engine.calls[-1][1][0]
+    assert (sent.width, sent.height, sent.num_frames, sent.num_inference_steps) == (*size, frames, 50)
+    with pytest.raises(ValueError, match="takes a text prompt"):
+        _run(worker.generate({"prompt_token_ids": [1], "multi_modal_data": {}}, {"output_modality": "video"}))
+
+
+def test_a_qwen_image_request_gets_its_defaults_and_no_video(fake_omni, tmp_path):
+    worker = _sync_worker(_model(tmp_path, "qwen", **_QWEN_IMAGE))
+    _run(worker.generate("a cat", {"output_modality": "image"}))
+    sent = fake_omni.instances[0].calls[-1][1][0]
+    assert (sent.width, sent.height, sent.num_inference_steps) == (1024, 1024, 50)
+    with pytest.raises(ValueError, match="generates images"):
+        _run(worker.generate("a cat", {"output_modality": "video"}))
+
+
+@pytest.mark.parametrize("asked, scale, negative", [({}, 4.0, " "), ({"guidance_scale": 2.5}, 2.5, " "),
+                                                    ({"guidance_scale": 1.0}, 1.0, None)])
+def test_qwen_image_guidance_is_its_true_cfg_scale(fake_omni, tmp_path, asked, scale, negative):
+    worker = _sync_worker(_model(tmp_path, "qwen", **_QWEN_IMAGE))
+    engine, prompts = fake_omni.instances[0], []
+    generate = engine.generate
+    engine.generate = lambda prompt, **kwargs: prompts.append(prompt) or generate(prompt, **kwargs)
+    result = _run(worker.generate("a cat", {"output_modality": "image", **asked}))
+    assert engine.calls[-1][1][0].true_cfg_scale == scale and prompts[0].get("negative_prompt") == negative
+    assert result["settings"]["guidance_scale"] == scale
+
+
 @pytest.mark.parametrize("job", [{"lora_peft_config": _LORA}, {"enable_lora": True}])
 @pytest.mark.parametrize("files", [
-    {"model_index.json": {"_class_name": "QwenImagePipeline"}},
+    {"model_index.json": {"_class_name": "FluxPipeline"}},
     {"config.json": {"model_type": "qwen3_vl"}},
     {},
 ])

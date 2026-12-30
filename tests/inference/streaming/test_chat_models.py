@@ -49,6 +49,8 @@ LOADER_ARCHITECTURES = {
     "dflash2": {"DFlash2DraftModel"},
     # The Cosmos3 reasoner with its generation tower attached; the loader trains the tower.
     "cosmos3_generator": {"Cosmos3ForConditionalGeneration"},
+    # Diffusers image and video transformers.
+    "diffusers_generator": {"WanTransformer3DModel", "QwenImageTransformer2DModel"},
 }
 # Trainable architectures deliberately left without chat mode, with the reason.
 TRAINED_WITHOUT_CHAT: dict[str, str] = {
@@ -63,6 +65,8 @@ TRAINED_WITHOUT_CHAT: dict[str, str] = {
         "the cosmos3_generator loader trains the image and video generation tower, which is sampled through "
         "vLLM-Omni for media, not served as a chat model; no chat parser is chosen for the Cosmos3 reasoner yet"
     ),
+    "WanTransformer3DModel": "a text-to-video diffusion transformer: it generates media, not text",
+    "QwenImageTransformer2DModel": "a text-to-image diffusion transformer: it generates media, not text",
 }
 
 
