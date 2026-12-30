@@ -1691,6 +1691,7 @@ def test_owned_runtime_admission_final_request_keeps_only_native_runtime_metadat
         "master_port": 12345,
         "zone_id": "training-zone",
         "_sp_model_parallelism_metadata": {"ep_size": 1},
+        "_job_media": object(),
     }
     cfg["training_config"]["debug"] = {engine_admission.RUNTIME_ADMISSION_KEY: admission}
     engine_admission.verify_final_runtime_request(cfg, admission, 8, 1)
