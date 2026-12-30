@@ -263,6 +263,7 @@ class Driver:
         master_addr: str | None = None,
         master_port: int | None = None,
         world_size: int | None = None,
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
         return await self._get_pool(model_id).sync_weights(
             groups, bucket_size, strategy=strategy,
@@ -270,7 +271,7 @@ class Driver:
             engine_only=engine_only, direct_mode=direct_mode,
             reverse=reverse,
             master_addr=master_addr, master_port=master_port,
-            world_size=world_size,
+            world_size=world_size, w13_layout=w13_layout,
         )
 
     async def sync_weights_broadcast(
@@ -284,12 +285,13 @@ class Driver:
         engine_only: bool = False,
         model_id: str | None = None,
         weight_format: str = "vllm",
+        w13_layout: str | None = None,
     ) -> dict[str, Any]:
         return await self._get_pool(model_id).sync_weights_broadcast(
             master_addr=master_addr, master_port=master_port,
             bucket_size=bucket_size, strategy=strategy, engine_only=engine_only,
             pause_mode=pause_mode, clear_cache=clear_cache,
-            weight_format=weight_format,
+            weight_format=weight_format, w13_layout=w13_layout,
         )
 
     async def sync_lora_weights_broadcast(
@@ -397,6 +399,11 @@ class Driver:
         Raises when the model has no ready worker in time; ``KeyError`` for an unknown model.
         """
         return await self._get_pool(model_id).media_modalities()
+
+    async def weight_export_layout(self, model_id: str | None = None) -> str | None:
+        """The export layout a trainer's full-weight sync to the model should use (see
+        ``ReplicaPool.weight_export_layout``): ``"mxfp8"`` for Inkling 2 MXFP8 experts, ``None`` otherwise."""
+        return await self._get_pool(model_id).weight_export_layout()
 
     # ------------------------------------------------------------------
     # Metrics

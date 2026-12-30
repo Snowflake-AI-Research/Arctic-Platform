@@ -10,7 +10,7 @@ import time
 
 import pytest
 import requests
-from vllm.entrypoints.launchers.cli_args import (
+from vllm.entrypoints.common.cli_args import (
     make_arg_parser, validate_parsed_serve_args)
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -30,12 +30,17 @@ def _build_server_cli(config: dict, port: int) -> list[str]:
     cmd = [
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
         "--port", str(port),
-        "--no-enable-log-requests",
+        "--disable-log-requests",
     ]
     for key, value in config.items():
         flag = f"--{key.replace('_', '-')}"
         if isinstance(value, bool):
-            cmd.append(flag if value else f"--no-{key.replace('_', '-')}")
+            if value:
+                cmd.append(flag)
+            elif key.startswith("enable_"):
+                cmd.append(f"--disable-{key[7:].replace('_', '-')}")
+            else:
+                cmd.append(f"--no-{key.replace('_', '-')}")
         elif isinstance(value, dict):
             cmd.extend([flag, json.dumps(value)])
         elif hasattr(value, 'model_dump'):

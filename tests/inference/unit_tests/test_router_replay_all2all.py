@@ -1,5 +1,7 @@
 import logging
 import pickle
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,6 +11,7 @@ from arctic_platform.inference.server.router_replay import (
     RouterReplayCacheTX,
     RouterReplayMissingError,
 )
+from arctic_platform.inference.server.router_replay import all2all
 from arctic_platform.inference.server.router_replay.all2all import (
     RouterReplayGroup,
     _compute_plan,
@@ -23,6 +26,7 @@ def _sender(rank, held, shape=(4, 2, 2), supports_allow_missing=True, staging_by
         role="sender", rank=rank, held=list(held), shapes={sid: list(shape) for sid in held},
         supports_allow_missing=supports_allow_missing,
         staging_bytes=staging_bytes, supports_staged_rounds=True, supports_token_ranges=True,
+        supports_active_sender_budgets=True,
     )
 
 
@@ -30,7 +34,7 @@ def _receiver(rank, needed, allow_missing=False, supports_allow_missing=True, to
     return _PerRankManifest(
         role="receiver", rank=rank, needed=list(needed), allow_missing=allow_missing,
         supports_allow_missing=supports_allow_missing, supports_staged_rounds=True,
-        token_ranges=token_ranges, supports_token_ranges=True,
+        token_ranges=token_ranges, supports_token_ranges=True, supports_active_sender_budgets=True,
     )
 
 
@@ -39,7 +43,10 @@ _PRE_ROUNDS_FIELDS = ("staging_bytes", "supports_staged_rounds")
 
 def _legacy(
     manifest,
-    fields=("allow_missing", "supports_allow_missing", "token_ranges", "supports_token_ranges", *_PRE_ROUNDS_FIELDS),
+    fields=(
+        "allow_missing", "supports_allow_missing", "token_ranges", "supports_token_ranges",
+        "supports_active_sender_budgets", *_PRE_ROUNDS_FIELDS,
+    ),
 ):
     """The manifest as a rank on an older planner sends it: by default the pre-``allow_missing`` one."""
     for name in fields:
@@ -57,6 +64,7 @@ class _FakePG:
 
     def __init__(self, peers):
         self._peers = list(peers)
+        self.store = SimpleNamespace(timeout=timedelta(seconds=300), check=lambda keys: False)
 
     def all_gather_obj(self, mine):
         return [mine if m.rank == mine.rank else m for m in self._peers]
@@ -97,6 +105,23 @@ def _group(role, rank, peers, nccl=None, device="cpu", staging_bytes=None):
         device=torch.device(device),
         staging_bytes=staging_bytes,
     )
+
+
+def test_preflight_counts_only_flattened_gpu_captures_with_new_peers():
+    sender = _PerRankManifest(
+        role="sender", rank=1, free_bytes=8, materialized_ids=["child"],
+        supports_materialized_preflight=True,
+    )
+    receiver = _PerRankManifest(role="receiver", rank=0, supports_materialized_preflight=True)
+    rounds = [
+        [all2all._TransferOp(1, 0, "flat", (40,))],
+        [all2all._TransferOp(1, 0, "child", (8,))],
+    ]
+    assert all2all._unfit_senders([receiver, sender], rounds) == []
+    too_large = [[all2all._TransferOp(1, 0, "child", (9,))]]
+    assert all2all._unfit_senders([receiver, sender], too_large)
+    receiver.supports_materialized_preflight = False
+    assert all2all._unfit_senders([receiver, sender], rounds)
 
 
 @pytest.fixture(autouse=True)
@@ -255,6 +280,7 @@ def test_uint16_ids_cross_as_bytes_and_land_exact():
     tx.put("rr1:a", ids)
     sender = _group("sender", 1, [_receiver(0, ["rr1:a"]), _sender(1, [])])
     peers = [_receiver(0, ["rr1:a"]), sender._build_send_manifest(tx.snapshot())]
+    peers[1].supports_completion_barrier = False  # The loopback peer does not run concurrently.
     sender.send(tx)
     [(dst, wire)] = sender.nccl.sent
     rx = RouterReplayCacheRX(device=torch.device("cpu"), max_bytes=1 << 20)
@@ -288,10 +314,39 @@ def test_staged_rounds_cap_each_senders_bytes_and_keep_plan_order():
 
 def test_staged_rounds_use_the_smallest_budget_and_send_an_oversized_capture_alone():
     manifests = [
-        _receiver(0, ["rr1:a", "rr1:b"]),
+        _receiver(0, ["rr1:a", "rr1:b", "rr1:c"]),
         _sender(1, ["rr1:a", "rr1:b"], staging_bytes=1 << 20),
+        _sender(2, ["rr1:c"], staging_bytes=8),
+    ]
+    plan, _ = _compute_plan(manifests)
+
+    assert _ops(_plan_rounds(manifests, plan)) == [
+        [(1, 0, "rr1:a"), (2, 0, "rr1:c")],
+        [(1, 0, "rr1:b")],
+    ]
+
+
+@pytest.mark.parametrize("unused_held", [[], ["rr1:unused"]])
+@pytest.mark.parametrize("active_budget", [None, 40])
+def test_staged_rounds_ignore_the_budget_of_a_sender_absent_from_the_plan(unused_held, active_budget):
+    manifests = [
+        _receiver(0, ["rr1:a", "rr1:b"]),
+        _sender(1, ["rr1:a", "rr1:b"], staging_bytes=active_budget),
+        _sender(2, unused_held, staging_bytes=8),
+    ]
+    plan, _ = _compute_plan(manifests)
+
+    assert _ops(_plan_rounds(manifests, plan)) == [[(1, 0, "rr1:a"), (1, 0, "rr1:b")]]
+
+
+@pytest.mark.parametrize("legacy_rank", [0, 1, 2])
+def test_staged_rounds_keep_the_old_budget_rule_for_any_older_peer(legacy_rank):
+    manifests = [
+        _receiver(0, ["rr1:a", "rr1:b"]),
+        _sender(1, ["rr1:a", "rr1:b"], staging_bytes=40),
         _sender(2, [], staging_bytes=8),
     ]
+    manifests[legacy_rank] = _legacy(manifests[legacy_rank], fields=("supports_active_sender_budgets",))
     plan, _ = _compute_plan(manifests)
 
     assert _ops(_plan_rounds(manifests, plan)) == [[(1, 0, "rr1:a")], [(1, 0, "rr1:b")]]
@@ -313,15 +368,19 @@ def test_plan_is_one_round_without_a_budget_or_with_a_peer_that_predates_rounds(
     assert _plan_rounds(manifests, plan) == [plan]
 
 
-def test_sender_advertises_staging_only_for_a_cache_off_the_nccl_device():
+def test_sender_advertises_staging_only_for_a_cache_off_the_nccl_device(monkeypatch):
+    monkeypatch.setattr(all2all, "_device_free_bytes", lambda device: 5678)
     group = _group("sender", 1, [], device="cuda:0", staging_bytes=1234)
     tx = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=1 << 20)
 
     host = group._build_send_manifest(tx.snapshot(), cache_device=tx.device)
     on_device = group._build_send_manifest(tx.snapshot(), cache_device=torch.device("cuda:0"))
+    receiver = _group("receiver", 0, [])._build_recv_manifest([])
 
     assert (host.staging_bytes, on_device.staging_bytes) == (1234, None)
+    assert (host.free_bytes, on_device.free_bytes) == (5678, None)
     assert host.supports_staged_rounds and on_device.supports_staged_rounds
+    assert all(m.supports_active_sender_budgets for m in (host, on_device, receiver))
 
 
 def test_staged_exchange_runs_one_fuse_per_round_on_both_sides_and_lands_exact(caplog):
@@ -331,8 +390,9 @@ def test_staged_exchange_runs_one_fuse_per_round_on_both_sides_and_lands_exact(c
     for sid, capture in captures.items():
         tx.put(sid, capture)
     needed = list(captures)
-    # A host-memory peer's 40-byte budget sets the rounds for every rank: two 16-byte captures each.
+    # An older host-memory peer's 40-byte budget sets the rounds for every rank.
     budget_peer = _sender(2, [], staging_bytes=40)
+    budget_peer.supports_active_sender_budgets = False
     sender = _group("sender", 1, [_receiver(0, needed), _sender(1, []), budget_peer])
     sender_manifest = sender._build_send_manifest(tx.snapshot(), cache_device=tx.device)
 

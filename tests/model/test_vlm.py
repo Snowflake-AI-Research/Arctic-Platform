@@ -15,10 +15,15 @@
 
 from types import SimpleNamespace
 
+import pytest
+import torch
 from torch import nn
 
+from arctic_platform.common.deepspeed_engine import initialize_training_engine
+from arctic_platform.model.implementations.moe.vlm import DummyVisionForwardMixin
 from arctic_platform.model.implementations.moe.vlm import get_language_model
 from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
+from arctic_platform.model.implementations.moe.vlm import refuse_media_training_with_trainable_vision_encoder
 
 
 class _PeftWrapper(nn.Module):
@@ -113,3 +118,97 @@ def test_override_resolves_on_the_pretrained_model():
 
     assert get_language_model(wrapped, override="model.language_model") is language_model
     assert get_vision_encoder(wrapped, override="model.visual") is vision_encoder
+
+
+def _media_vlm(model_type: str, *, dummy_vision_forward: bool = False) -> nn.Module:
+    """A trainable vision tower and language model at the registry's paths."""
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type=model_type)
+    model.model = type("Inner", (DummyVisionForwardMixin, nn.Module), {})() if dummy_vision_forward else nn.Module()
+    model.model.visual = nn.Linear(2, 2)
+    model.model.language_model = nn.Linear(2, 2)
+    return model
+
+
+def test_cosmos3_omni_resolves_its_vision_tower_and_language_model():
+    model = _media_vlm("cosmos3_omni")
+
+    assert get_vision_encoder(model) is model.model.visual
+    assert get_language_model(model) is model.model.language_model
+    assert get_vision_encoder(_PeftWrapper(model)) is model.model.visual
+
+
+def test_cosmos3_omni_from_transformers_resolves_its_vision_tower():
+    transformers = pytest.importorskip("transformers")
+    if "cosmos3_omni" not in transformers.models.auto.configuration_auto.CONFIG_MAPPING_NAMES:
+        pytest.skip("this transformers has no cosmos3_omni")
+    config = transformers.AutoConfig.for_model(
+        "cosmos3_omni",
+        text_config={
+            "model_type": "qwen3_vl_text",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "rope_scaling": {"mrope_interleaved": True, "mrope_section": [2, 1, 1], "rope_type": "default"},
+        },
+        vision_config={
+            "model_type": "qwen3_vl",
+            "depth": 1,
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "out_hidden_size": 32,
+            "num_position_embeddings": 16,
+            "deepstack_visual_indexes": [0],
+        },
+    )
+    model = transformers.AutoModelForImageTextToText.from_config(config, dtype=torch.float32)
+
+    vision = get_vision_encoder(model)
+    assert vision is not None and vision is model.model.visual
+    assert get_language_model(model) is model.model.language_model
+
+
+def test_a_full_parameter_cosmos3_omni_media_job_is_refused():
+    model = _media_vlm("cosmos3_omni")
+
+    with pytest.raises(ValueError, match="full-parameter media training of cosmos3_omni is not supported"):
+        refuse_media_training_with_trainable_vision_encoder(model)
+    with pytest.raises(ValueError, match="full-parameter media training of cosmos3_omni"):
+        refuse_media_training_with_trainable_vision_encoder(_PeftWrapper(model))
+    # Refused before DeepSpeed or an optimizer is built.
+    with pytest.raises(ValueError, match="Train it with LoRA"):
+        initialize_training_engine(
+            model, {}, optimizer=None, ep_size=1, mpu=None, model_path="unused", rank=0, media_job=True
+        )
+
+
+def test_a_cosmos3_omni_media_job_with_a_frozen_vision_tower_passes():
+    # A LoRA job: apply_peft leaves every vision-tower parameter frozen.
+    model = _media_vlm("cosmos3_omni")
+    model.model.visual.requires_grad_(False)
+
+    refuse_media_training_with_trainable_vision_encoder(model)
+    refuse_media_training_with_trainable_vision_encoder(_PeftWrapper(model))
+
+
+@pytest.mark.parametrize(
+    "model_type, dummy_vision_forward",
+    [
+        ("qwen4_exp", True),
+        ("qwen4_exp", False),
+        ("qwen3_5_moe", False),
+        ("qwen3_5", True),
+        ("qwen3_vl", False),
+        ("cosmos3_omni", True),
+    ],
+)
+def test_other_media_jobs_keep_a_trainable_vision_tower(model_type, dummy_vision_forward):
+    model = _media_vlm(model_type, dummy_vision_forward=dummy_vision_forward)
+
+    refuse_media_training_with_trainable_vision_encoder(model)
+    assert all(parameter.requires_grad for parameter in model.parameters())

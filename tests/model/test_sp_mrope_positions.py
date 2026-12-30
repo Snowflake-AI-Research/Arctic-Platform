@@ -70,9 +70,9 @@ def _spy_on_boundary_reads(monkeypatch, module) -> list[torch.Tensor]:
     """Record the positions ``module`` hands to ``cu_seqlens_from_position_ids``."""
     seen = []
 
-    def spy(position_ids):
+    def spy(position_ids, stash=None):
         seen.append(position_ids)
-        return cu_seqlens_from_position_ids(position_ids)
+        return cu_seqlens_from_position_ids(position_ids, stash)
 
     monkeypatch.setattr(module, "cu_seqlens_from_position_ids", spy)
     return seen

@@ -122,7 +122,7 @@ with _vllm_stand_in():
     from arctic_platform.inference.server.scheduler import Scheduler, _compute_prefix_hash
     from arctic_platform.inference.server.worker import InferenceWorker, WorkerLifecycleState
 
-WorkerClass = InferenceWorker.__ray_metadata__.modified_class
+WorkerClass = InferenceWorker
 
 START, END = 10, 11
 IMAGE_PAD = 151655
@@ -1195,6 +1195,32 @@ def test_worker_media_modalities_are_empty_without_a_media_spec(monkeypatch):
     nested = SimpleNamespace(image_token_id=78, video_token_id=79)
     worker = _media_worker(hf_config=SimpleNamespace(model_type="other_vl", image_token_id=77, text_config=nested))
     assert worker.media_modalities() == {}
+
+
+def test_worker_media_modalities_for_cosmos3_omni_reads_the_config_ids(monkeypatch):
+    """``cosmos3_omni``'s ids are the config's, not constants; needs no transformers."""
+    _video_libraries(monkeypatch, *_VIDEO_LIBRARIES)
+    other_ids = SimpleNamespace(model_type="cosmos3_omni", image_token_id=901, video_token_id=902)
+    assert _media_worker(hf_config=other_ids).media_modalities() == _ENGINE_IDS
+
+
+def test_worker_media_modalities_for_cosmos3_omni(monkeypatch):
+    """Cosmos3's reasoner checkpoint (``cosmos3_omni``) takes the Qwen-VL spec: image and video, with the ids of its
+    config (nvidia/Cosmos3-Nano's config.json)."""
+    transformers = pytest.importorskip("transformers")
+    fields = {
+        "image_token_id": 151655,
+        "video_token_id": 151656,
+        "vision_start_token_id": 151652,
+        "vision_end_token_id": 151653,
+        "vision_config": {"spatial_merge_size": 2},
+    }
+    try:
+        hf_config = transformers.AutoConfig.for_model("cosmos3_omni", **fields)
+    except ValueError:
+        pytest.skip("this transformers has no cosmos3_omni config")
+    _video_libraries(monkeypatch, *_VIDEO_LIBRARIES)
+    assert _media_worker(hf_config=hf_config).media_modalities() == {"image": 151655, "video": 151656}
 
 
 def test_muse_spark_media_modalities_use_its_processor_placeholders(monkeypatch):

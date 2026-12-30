@@ -47,6 +47,10 @@ runs correctly here:
   from, so `use_kl_loss` / `use_kl_in_reward` must be off. Asking for them
   raises from `_CortexClientShim.fwd_no_grad` rather than substituting zeros,
   which would reduce the KL to a function of the current policy alone.
+* **No log-prob sub-job.** Cortex accepts only training and sampling
+  sub-jobs, so `log_prob_gpus` must be `0` and `log_prob_job_id` unset;
+  `ArcticClientConfig` raises otherwise. The on-prem server keeps its log-prob
+  engine.
 * **Weight sync via NCCL only.** `save_weights` (SkyRL's disk-based reload)
   raises; use `sync_weights()` or `save_checkpoint()`.
 * **`wake_*` / `sleep_*` are no-ops.** Cortex sub-jobs are always awake; the

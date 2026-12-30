@@ -46,6 +46,10 @@ _AP_CONVERTERS: dict[str, tuple[str, str]] = {
         "arctic_platform.model.implementations.qwen38.modeling_qwen4_exp",
         "Qwen4ExpForConditionalGenerationPrimeRL",
     ),
+    "qwen4_moe": (
+        "arctic_platform.model.implementations.qwen38.modeling_qwen4_moe",
+        "Qwen4MoeForConditionalGenerationPrimeRL",
+    ),
     "glm_moe_dsa": (
         "arctic_platform.model.implementations.glm52.models.glm_moe_dsa.modeling_glm_moe_dsa",
         "GlmMoeDsaForCausalLM",

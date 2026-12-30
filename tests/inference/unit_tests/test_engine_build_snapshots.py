@@ -172,6 +172,8 @@ class _FakeLLM:
         if method == "served_lora_names":
             # One rank whose served tree drops PEFT's wrapper prefix, as dense models do.
             return [[name.replace("base_model.model.", "") for name in args[0]]]
+        if method == "served_expert_lora_support":
+            return [{"model": "qwen3", "architecture": "Qwen3ForCausalLM", "experts_without_lora": []}]
         if method == "unbound_lora_modules":
             return [[]]
         raise AssertionError(f"unexpected collective_rpc {method}")
@@ -256,13 +258,12 @@ def _capture_engine_start(monkeypatch):
 
     captured, calls = {}, []
 
-    class _CapturingAsyncLLM:
-        @classmethod
-        def from_vllm_config(cls, vllm_config, **kwargs):
-            captured.update(vllm_config=vllm_config, kwargs=kwargs)
-            return _FakeLLM(vllm_config, calls)
+    def from_vllm_config(cls, vllm_config, **kwargs):
+        captured.update(vllm_config=vllm_config, kwargs=kwargs)
+        return _FakeLLM(vllm_config, calls)
 
-    monkeypatch.setattr(async_llm_module, "AsyncLLM", _CapturingAsyncLLM)
+    # Startup patches need the real class; intercept only the weight-loading boundary.
+    monkeypatch.setattr(async_llm_module.AsyncLLM, "from_vllm_config", classmethod(from_vllm_config))
     return captured, calls
 
 
@@ -271,7 +272,7 @@ def build_with_worker(engine_kwargs, extra_env, monkeypatch):
     from arctic_platform.inference.server.worker import InferenceWorker
 
     captured, calls = _capture_engine_start(monkeypatch)
-    worker = InferenceWorker.__ray_metadata__.modified_class()
+    worker = InferenceWorker()
     asyncio.run(worker.initialize(dict(engine_kwargs), extra_env=extra_env))
     state = dict(
         chat_model=worker._chat_model,

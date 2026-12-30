@@ -35,7 +35,7 @@ def test_fused_swiglu_matches_reference_forward_and_backward(limit):
     gate = (torch.randn(3001, 512, device="cuda") * 4).double()
     up = (torch.randn(3001, 512, device="cuda") * 4).double()
     if limit is not None:
-        # Values exactly at the bounds take the gradient, as torch.clamp's do.
+        # Exercise the installed torch.clamp's convention at exact bounds too.
         gate[0, :4] = limit
         up[0, :4] = torch.tensor([limit, -limit, limit, -limit], device="cuda")
     grad = torch.randn(3001, 512, device="cuda").double()
@@ -52,7 +52,42 @@ def test_fused_swiglu_matches_reference_forward_and_backward(limit):
     torch.testing.assert_close(g.grad.double(), g64.grad, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(u.grad.double(), u64.grad, rtol=2e-2, atol=2e-2)
     if limit is not None:
-        assert (g.grad[0, :4] != 0).all() and (u.grad[0, :4] != 0).all()
+        assert torch.equal(g.grad[0, :4] == 0, g64.grad[0, :4] == 0)
+        assert torch.equal(u.grad[0, :4] == 0, u64.grad[0, :4] == 0)
+
+
+@pytest.mark.parametrize("limit", [1.5, 10.0])
+@pytest.mark.parametrize("bounds_inclusive", [None, False, True])
+def test_fused_swiglu_clamp_boundary_gradients_match_reference(limit, bounds_inclusive, monkeypatch):
+    from arctic_platform.model.implementations.kernels import fused_swiglu as kernel
+
+    if bounds_inclusive is not None:
+        monkeypatch.setattr(kernel, "_CLAMP_BOUNDS_INCLUSIVE", bounds_inclusive)
+
+    values = torch.tensor([-limit - 0.125, -limit, -limit + 0.125, limit - 0.125, limit, limit + 0.125], device="cuda")
+    gate, up = torch.meshgrid(values, values, indexing="ij")
+    gate, up = gate.contiguous().requires_grad_(), up.contiguous().requires_grad_()
+    reference_gate, reference_up = gate.detach().clone().requires_grad_(), up.detach().clone().requires_grad_()
+    if bounds_inclusive is None:
+        expected = _reference(reference_gate, reference_up, limit)
+    else:
+        # Exercise both specializations on any torch build; where makes the
+        # selected boundary derivative explicit without changing the forward.
+        pass_gate = reference_gate <= limit if bounds_inclusive else reference_gate < limit
+        pass_up = (
+            (reference_up >= -limit) & (reference_up <= limit)
+            if bounds_inclusive
+            else (reference_up > -limit) & (reference_up < limit)
+        )
+        clamped_gate = torch.where(pass_gate, reference_gate, reference_gate.clamp(max=limit).detach())
+        clamped_up = torch.where(pass_up, reference_up, reference_up.clamp(-limit, limit).detach())
+        expected = F.silu(clamped_gate) * clamped_up
+    expected.sum().backward()
+    actual = kernel.fused_swiglu(gate, up, limit)
+    actual.sum().backward()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=2e-6)
+    torch.testing.assert_close(gate.grad, reference_gate.grad, rtol=0, atol=2e-6)
+    torch.testing.assert_close(up.grad, reference_up.grad, rtol=0, atol=2e-6)
 
 
 def test_grouped_expert_lora_rows_matches_padded_lora():

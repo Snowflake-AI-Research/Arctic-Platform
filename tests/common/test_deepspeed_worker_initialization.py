@@ -91,6 +91,7 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
     worker.rank, worker.world_size, worker.master_port = 0, 8, 12345
     model = torch.nn.Identity()
+    model.config = SimpleNamespace(model_type="cosmos3_omni")
     observed = {}
     monkeypatch.setattr(mod.deepspeed, "init_distributed", lambda: None)
     monkeypatch.setattr(mod, "pr0", lambda *args: None)
@@ -134,7 +135,56 @@ def test_expert_parallel_worker_builds_the_moe_spec_and_splits_expert_groups(mon
     assert observed["engine"]["ep_size"] == 8
     assert observed["engine"]["mpu"] is None
     assert observed["engine"]["media_job"] is media_job
+    assert worker._text_only_media_guard is not media_job
     assert observed["ds_config"]["train_batch_size"] == 8
+    assert worker._expert_parallel
+
+
+def _checkpoint_worker(monkeypatch, *, expert_parallel):
+    pytest.importorskip("ray")
+    pytest.importorskip("deepspeed")
+    from arctic_platform.common import deepspeed_worker as mod
+    from arctic_platform.common.utils import expert_parallel_checkpoint as epc
+    from arctic_platform.common.utils import universal_checkpoint as uc
+
+    calls = []
+
+    def record(name, result=None):
+        def call(engine, path, **kwargs):
+            assert engine is worker.engine
+            calls.append((name, path, *([kwargs] if kwargs else [])))
+            return result
+
+        return call
+
+    engine = SimpleNamespace(global_steps=7, module=torch.nn.Linear(1, 1), zero_optimization_stage=lambda: 2)
+    engine.save_checkpoint = lambda path, **kwargs: record("deepspeed save")(engine, path, **kwargs)
+    monkeypatch.setattr(epc, "save_expert_parallel_checkpoint", record("expert-parallel save"))
+    monkeypatch.setattr(epc, "load_deepspeed_checkpoint", record("load", ("/ckpt", {})))
+    monkeypatch.setattr(uc, "load_checkpoint_with_dp_resize", record("resize load", ("/ckpt/universal", {})))
+    worker = object.__new__(mod.DeepSpeedWorker.__ray_metadata__.modified_class)
+    worker.engine, worker._expert_parallel = engine, expert_parallel
+    return worker, calls
+
+
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_worker_saves_expert_parallel_checkpoints_in_the_resizable_format(monkeypatch, expert_parallel):
+    worker, calls = _checkpoint_worker(monkeypatch, expert_parallel=expert_parallel)
+    assert worker.save_checkpoint("/ckpt") == {"path": "/ckpt", "hf_path": None, "global_step": 7}
+    name = "expert-parallel save" if expert_parallel else "deepspeed save"
+    assert calls == [(name, "/ckpt", {"exclude_frozen_parameters": False})]
+
+
+def test_worker_loads_through_the_resize_path_only_when_asked(monkeypatch):
+    worker, calls = _checkpoint_worker(monkeypatch, expert_parallel=True)
+    assert worker.load_checkpoint("/ckpt") == 7
+    assert worker.load_checkpoint("/ckpt", universal_checkpoint_resize=True) == 7
+    assert worker.load_checkpoint("/ckpt", universal_checkpoint_resize=True, merge_workers=4) == 7
+    assert calls == [
+        ("load", "/ckpt", {"custom_load_fn": None}),
+        ("resize load", "/ckpt", {"extract_workers": None, "merge_workers": None}),
+        ("resize load", "/ckpt", {"extract_workers": None, "merge_workers": 4}),
+    ]
 
 
 class _Tower(torch.nn.Module):
