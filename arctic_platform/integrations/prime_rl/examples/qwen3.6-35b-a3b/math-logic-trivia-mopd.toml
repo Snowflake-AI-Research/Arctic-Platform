@@ -28,6 +28,8 @@ project = "prime_rl_cortex_training"
 attn = "flash_attention_3"
 ep = 8
 ac_offloading = "None"  # prime-rl offloads activations by default
+# Cortex trains every parameter: prime-rl's RL default freezes the MoE routers, which Cortex cannot.
+freeze_moe_router = false
 
 [trainer.model.ac]
 freq = 1

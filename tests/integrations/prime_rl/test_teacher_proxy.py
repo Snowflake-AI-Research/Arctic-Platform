@@ -30,8 +30,8 @@ import orjson
 import pytest
 from aiohttp import web
 from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.orchestrator.clients import connect_frozen_client
 
+from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.config import CortexConfig
 from arctic_platform.integrations.prime_rl.config import CortexTeacherConfig
 from arctic_platform.integrations.prime_rl.config import CortexTeacherProxyConfig
@@ -40,6 +40,22 @@ from arctic_platform.integrations.prime_rl.teacher import generate_response
 from arctic_platform.integrations.prime_rl.teacher import sequence_fingerprint
 from arctic_platform.testing_utils import get_unique_port_number
 from arctic_platform.testing_utils import reserve_free_port
+
+
+async def connect_frozen_client(config: FrozenModelConfig):
+    """prime-rl's client of a frozen teacher, as its opd algorithm connects one."""
+    if SAMPLE_LINE:
+        from prime_rl.orchestrator.algo.base import connect_frozen_pool
+
+        return await connect_frozen_pool(config)
+    from prime_rl.orchestrator.clients import connect_frozen_client as connect
+
+    return await connect(config)
+
+
+async def close(client) -> None:
+    await (client.stop() if SAMPLE_LINE else client.aclose())
+
 
 pytestmark = pytest.mark.usefixtures("cortex_env")
 
@@ -102,7 +118,10 @@ class ProxyServer:
 
     @property
     def frozen_model(self) -> FrozenModelConfig:
-        return FrozenModelConfig(name=TEACHER, base_url=self.config.teacher.base_url, wait_for_ready_timeout=10)
+        base_url = self.config.teacher.base_url
+        return FrozenModelConfig(
+            name=TEACHER, base_url=[base_url] if SAMPLE_LINE else base_url, wait_for_ready_timeout=10
+        )
 
 
 @pytest.fixture
@@ -127,7 +146,7 @@ def test_prime_rl_scores_through_the_proxy(generate_response_model):
             try:
                 return await client.score(token_ids)
             finally:
-                await client.aclose()
+                await close(client)
 
     scores = asyncio.run(roundtrip())
 
@@ -213,7 +232,7 @@ def test_a_missing_teacher_position_fails_the_score(generate_response_model, no_
             try:
                 return await client.score([5, 17, 3, 4])
             finally:
-                await client.aclose()
+                await close(client)
 
     with pytest.raises(openai.InternalServerError):
         asyncio.run(roundtrip())
@@ -226,7 +245,9 @@ def test_a_sequence_too_long_for_the_teacher_is_rejected(generate_response_model
             try:
                 return await client.score([1, 2, 3, 4])
             finally:
-                await client.aclose()
+                await close(client)
 
-    with pytest.raises(openai.BadRequestError, match="shorter than its max_model_len 4"):
+    with pytest.raises(openai.BadRequestError) as error:
         asyncio.run(roundtrip())
+    # Some prime-rl versions read the score as a raw response, so the message omits the body.
+    assert "shorter than its max_model_len 4" in error.value.response.text

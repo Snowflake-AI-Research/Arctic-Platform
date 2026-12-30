@@ -37,6 +37,7 @@ import numpy as np
 import pytest
 
 from arctic_platform.integrations.prime_rl import rl
+from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.checkpoint import ORCHESTRATOR_STATE
 from arctic_platform.integrations.prime_rl.checkpoint import orchestrator_state_path
 from arctic_platform.integrations.prime_rl.checkpoint import read_records
@@ -48,6 +49,10 @@ from arctic_platform.integrations.prime_rl.config import CortexWorkerResume
 from .test_payload import micro_batches
 from .test_payload import opd_sample
 from .test_payload import rl_sample
+
+pytestmark = pytest.mark.skipif(
+    SAMPLE_LINE, reason="Cortex resume and its examples need the pinned prime-rl; test_sample_line.py covers this one"
+)
 
 pytest.importorskip("i3_math")
 
@@ -116,7 +121,7 @@ class FakeTraining:
         self.transport = self
         self.session = SimpleNamespace(close=lambda: None)
 
-    def fwd_bwd(self, payload: dict, processing: dict) -> dict:
+    def fwd_bwd(self, payload: dict, processing: dict, router_replay: dict | None = None) -> dict:
         if self.fail_at is not None and sum(call[0] == "fwd_bwd" for call in self.calls) + 1 == self.fail_at:
             raise ConnectionError("the worker died")
         context = payload["context"]
@@ -190,7 +195,7 @@ def make_worker(w, monkeypatch, config, kind: str, training: FakeTraining, resum
         harness.logged.append(metrics)
 
     worker.offer = recording_offer
-    monkeypatch.setattr(w.monitors, "log", log)
+    monkeypatch.setattr(worker.monitors, "log", log)
     return harness
 
 
@@ -282,7 +287,7 @@ def test_a_resumed_worker_loads_and_syncs_before_serving(worker_module, load_con
 
     receivers: list[int] = []
 
-    def setup_batch_receiver(output_dir, data_rank, current_step, transport):
+    def batch_receiver(output_dir, current_step, transport):
         receivers.append(current_step)
         return FakeOrchestrator("opd", output_dir, current_step, last=0)
 
@@ -302,9 +307,9 @@ def test_a_resumed_worker_loads_and_syncs_before_serving(worker_module, load_con
     monkeypatch.setattr(w, "ArcticRLClient", lambda client_config: training)
     monkeypatch.setattr(w, "AsyncArcticRLClient", lambda client_config: sampler)
     monkeypatch.setattr(w, "load_tokenizer", lambda name: None)
-    monkeypatch.setattr(w, "setup_batch_receiver", setup_batch_receiver)
-    monkeypatch.setattr(w.monitors, "setup", noop)
-    monkeypatch.setattr(w.monitors, "finalize", noop)
+    monkeypatch.setattr(w, "batch_receiver", batch_receiver)
+    monkeypatch.setattr(worker.monitors, "setup", noop)
+    monkeypatch.setattr(worker.monitors, "finalize", noop)
     monkeypatch.setattr(w.web, "TCPSite", Site)
     # A stale broadcast of the interrupted run, past the resume point.
     stale = w.get_step_path(w.get_broadcast_dir(worker.output_dir), 5)

@@ -38,13 +38,13 @@ from arctic_platform.client.credentials import is_auth_expired
 from arctic_platform.client.credentials import json_body
 from arctic_platform.client.credentials import worth_checking_for_expiry
 
+from . import _prime_rl
 from .config import CortexConnectionConfig
 from .config import CortexRLConfig
 from .config import CortexTeacherConfig
 
 JOB_TERMINAL_STATES = ("failed", "done", "cancelled", "canceled")
 SUB_JOB_TYPES = ("training", "sampling")
-ADAMW_EPS = 1e-8  # torch.optim.AdamW's default, which the native trainer uses
 
 
 def short_state(status: Any) -> str:
@@ -71,7 +71,7 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             "lr": optim.lr,
             "weight_decay": optim.weight_decay,
             "betas": [optim.betas1, optim.betas2],
-            "eps": ADAMW_EPS,
+            "eps": _prime_rl.adamw_eps(optim),
         },
         "ds_config": {
             "train_micro_batch_size_per_gpu": 1,
@@ -99,10 +99,15 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             "optimization_dtype": model.optimization_dtype,
             "moe_use_grouped_mm": True,
             "fused_lm_head_token_chunk_size": model.fused_lm_head_token_chunk_size,
-            "fp32_lm_head": False,
+            "fp32_lm_head": getattr(model, "fp32_lm_head", False),
             "fused_cross_entropy": False,
             **training.prime_rl,
         }
+        if model.ep == 1:
+            # Without expert parallelism Cortex reads the LM head settings at the top level only.
+            for key in ("fp32_lm_head", "fused_lm_head_token_chunk_size"):
+                if training_config["prime_rl"][key] is not None:
+                    training_config[key] = training_config["prime_rl"][key]
         if model.attn != "auto":
             training_config["attn_impl"] = model.attn
         if training.sp_size > 1:
@@ -112,6 +117,8 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             if model.ac_offloading is not None:
                 ac_config["offload_config"] = {"enabled": True}
             training_config["ac_config"] = ac_config
+        if config.freeze_router:
+            training_config["model_options"] = {"moe": {"freeze_router": True}}
     else:
         # Dense model on Cortex's default provider: the model forward returns logits, so GRPO's
         # compute_logprobs needs no MoE/ep/sp block, no chunked LM head, and no per-token temperature.
@@ -119,6 +126,12 @@ def training_sub_job(config: CortexRLConfig) -> dict[str, Any]:
             training_config["model_provider"] = training.model_provider
         if model.ac is not None:
             training_config["activation_checkpointing"] = True
+    if config.trainer.enable_router_replay:
+        training_config["router_replay"] = {
+            "enabled": True,
+            "mode": config.cortex.router_replay.mode,
+            "max_cache_bytes": config.cortex.router_replay.training_cache_bytes,
+        }
     training_config.update(training.extra)
     return {
         "job_type": "training",
@@ -150,13 +163,19 @@ def _sampling_sub_job(
 
 def sampling_sub_job(config: CortexRLConfig) -> dict[str, Any]:
     sampling = config.cortex.sampling
-    return _sampling_sub_job(
+    sub_job = _sampling_sub_job(
         config.orchestrator.model.name,
         config.orchestrator.seq_len,
         sampling.num_gpus,
         sampling.gpu_memory_utilization,
         sampling.vllm_config,
     )
+    if config.trainer.enable_router_replay:
+        sub_job["inference_config"]["router_replay"] = {
+            "enabled": True,
+            "max_cache_bytes": config.cortex.router_replay.sampling_cache_bytes,
+        }
+    return sub_job
 
 
 def _with_debug(body: dict[str, Any], config: CortexRLConfig) -> dict[str, Any]:

@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from arctic_platform.integrations.prime_rl._prime_rl import SAMPLE_LINE
 from arctic_platform.integrations.prime_rl.checkpoint import CHECKPOINTS_FILE
 from arctic_platform.integrations.prime_rl.checkpoint import ORCHESTRATOR_STATE
 from arctic_platform.integrations.prime_rl.checkpoint import SUPERSEDED_CHECKPOINTS_FILE
@@ -210,6 +211,7 @@ class TrainSource:
         self.rng.setstate(state["rng"])
 
 
+@pytest.mark.skipif(SAMPLE_LINE, reason="Cortex resume needs prime-rl's resume.dir, which this version lacks")
 def test_the_orchestrator_resumes_from_the_snapshot(tmp_path):
     """prime-rl's orchestrator checkpoint manager loads a record's snapshot as ``resume.dir``."""
     from prime_rl.configs.shared import ResumeConfig
