@@ -86,7 +86,7 @@ _JOB_TERMINAL = ("failed", "done", "cancelled", "canceled", "terminated")
 _REQUEST_DONE = ("completed", "done", "succeeded")
 _REQUEST_FAILED = ("failed", "cancelled", "canceled")
 # JobHandles role -> Cortex sub-job job_type name.
-_SUB_JOB_KEY = {"training": "training", "sampling": "sampling", "log_prob": "log_probability"}
+_SUB_JOB_KEY = {"training": "training", "sampling": "sampling"}
 
 Send = dict[str, Any]  # keyword arguments for one HTTP request
 

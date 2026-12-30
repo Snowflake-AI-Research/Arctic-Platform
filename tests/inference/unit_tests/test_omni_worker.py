@@ -366,6 +366,7 @@ def test_an_omni_pool_takes_no_shared_or_spanning_placement(monkeypatch, kwargs)
 # ModelConfig by test_every_dropped_field_has_a_refusal_case.
 _DROPPED_FIELD_VALUES = {
     "tensor_parallel_size": 2,
+    "engine_step_profile": {"start_step": 1, "num_steps": 1},
     "pipeline_parallel_size": 2,
     "distributed_executor_backend": "ray",
     "max_model_len": 4096,

@@ -95,6 +95,7 @@ class TestA1RegistryHygiene(TestCasePlus):
         from arctic_platform.common.registry import BATCHING_CALLBACK_ATTR
         from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
         from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
+        from arctic_platform.common.registry import MODEL_FORWARD_CALLBACK_ATTR
         from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
 
         fn = LOSS_FNS["ap_grpo"]
@@ -106,6 +107,7 @@ class TestA1RegistryHygiene(TestCasePlus):
             ("batching_callback", BATCHING_CALLBACK_ATTR),
             ("validation_callback", VALIDATION_CALLBACK_ATTR),
             ("model_call_count_callback", MODEL_CALL_COUNT_CALLBACK_ATTR),
+            ("model_forward_callback", MODEL_FORWARD_CALLBACK_ATTR),
             ("metrics_callback", METRICS_CALLBACK_ATTR),
         ):
             original = getattr(fn, attr)

@@ -390,6 +390,8 @@ def test_release_unregisters_drops_the_pages_and_makes_the_mapping_inaccessible(
     host = worker._semip_host
     ptrs = [e.ptr for e in host.values()]
     assert not any(_faults(p) for p in ptrs)
+    if os.path.exists("/proc/self/smaps"):
+        assert all(_resident_pages(e.ptr, e.nbytes) > 0 for e in host.values())
     out = host.release()
 
     assert sorted(n for n, _ in out["released"]) == sorted([_WEIGHT, _SCALE])
@@ -399,18 +401,22 @@ def test_release_unregisters_drops_the_pages_and_makes_the_mapping_inaccessible(
     assert all(e.dropped and not e.registered for e in host.values())
     assert all(_faults(p) for p in ptrs)
     if os.path.exists("/proc/self/smaps"):
-        assert _rss_kb(ptrs[0]) == 0
+        assert all(_resident_pages(e.ptr, e.nbytes) == 0 for e in host.values())
     assert host.release()["released"] == []
 
 
-def _rss_kb(ptr):
-    with open("/proc/self/smaps") as f:
-        lines = f.read().splitlines()
-    for i, line in enumerate(lines):
-        lo = line.split("-", 1)[0]
-        if re.fullmatch(r"[0-9a-f]+", lo) and int(lo, 16) == ptr:
-            return next(int(x.split()[1]) for x in lines[i + 1:] if x.startswith("Rss:"))
-    raise AssertionError("mapping not in smaps")
+def _resident_pages(ptr, nbytes):
+    # Adjacent mappings may share one VMA, so check only this range.
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    pages = (nbytes + page_size - 1) // page_size
+    residency = (ctypes.c_ubyte * pages)()
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte)]
+    libc.mincore.restype = ctypes.c_int
+    if libc.mincore(ptr, nbytes, residency) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return sum(bool(page & 1) for page in residency)
 
 
 def test_a_table_that_changed_since_load_stays_in_the_image(hw):

@@ -8,12 +8,11 @@ import pytest
 
 from arctic_platform.inference.vllm import config
 from arctic_platform.inference.vllm import cosmos3_lora
-from arctic_platform.inference.vllm import cross_node_symm_mem
 from arctic_platform.inference.vllm import qwen_vl_video_wrapper
 from arctic_platform.inference.vllm import decoded_tail_prefix_hit
 from arctic_platform.inference.vllm import dense_prompt_logprobs
 from arctic_platform.inference.vllm import deepseek_v41_lora
-from arctic_platform.inference.vllm import glm5next_lora
+from arctic_platform.inference.vllm import flashinfer_sparse_mla_plan
 from arctic_platform.inference.vllm import hybrid_state_fixes
 from arctic_platform.inference.vllm import kda_spec_single_state
 from arctic_platform.inference.vllm import kv_group_size
@@ -21,6 +20,7 @@ from arctic_platform.inference.vllm import mamba_completion_refresh
 from arctic_platform.inference.vllm import mrope_yarn
 from arctic_platform.inference.vllm import packed_kv_pages
 from arctic_platform.inference.vllm import required_patches
+from arctic_platform.inference.vllm import resume_prefill_checkpoint
 from arctic_platform.inference.vllm import router_replay
 from arctic_platform.inference.vllm import sparse_mla_verify_rows
 from arctic_platform.inference.vllm import sparse_topk_order
@@ -59,6 +59,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("dense_prompt_logprobs"),
     )
     monkeypatch.setattr(
+        flashinfer_sparse_mla_plan,
+        "ensure_flashinfer_sparse_mla_plan",
+        lambda: calls.append("flashinfer_sparse_mla_plan"),
+    )
+    monkeypatch.setattr(
         hybrid_state_fixes,
         "apply_hybrid_state_fixes",
         lambda: calls.append("hybrid_state"),
@@ -83,7 +88,6 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "ensure_dflash_max_position_patch",
         lambda: calls.append("dflash_max_position"),
     )
-    monkeypatch.setattr(glm5next_lora, "ensure_glm5next_lora", lambda: calls.append("glm5next_lora"))
     monkeypatch.setattr(cosmos3_lora, "ensure_cosmos3_lora", lambda: calls.append("cosmos3_lora"))
     monkeypatch.setattr(
         kv_group_size,
@@ -112,6 +116,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         lambda: calls.append("mamba_completion_refresh"),
     )
     monkeypatch.setattr(
+        resume_prefill_checkpoint,
+        "ensure_resume_prefill_checkpoint",
+        lambda: calls.append("resume_prefill_checkpoint"),
+    )
+    monkeypatch.setattr(
         kda_spec_single_state,
         "ensure_kda_spec_single_state_patch",
         lambda: calls.append("kda_spec_single_state"),
@@ -120,11 +129,6 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         qwen_vl_video_wrapper,
         "ensure_qwen_vl_video_wrapper_fix",
         lambda: calls.append("qwen_vl_video_wrapper"),
-    )
-    monkeypatch.setattr(
-        cross_node_symm_mem,
-        "ensure_cross_node_symm_mem_guard",
-        lambda: calls.append("cross_node_symm_mem"),
     )
 
     required_patches.apply_required_vllm_patches()
@@ -136,11 +140,11 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "spec_decode_grammar",
         "deepseek_v41_lora",
         "dense_prompt_logprobs",
+        "flashinfer_sparse_mla_plan",
         "hybrid_state",
         "tp_spec_decode_sync",
         "sparse_mla_verify_rows",
         "sparse_topk_order",
-        "glm5next_lora",
         "cosmos3_lora",
         "kv_group_size",
         "packed_kv_pages",
@@ -148,9 +152,9 @@ def test_required_vllm_patches_are_applied_together(monkeypatch):
         "dflash_max_position",
         "mrope_yarn",
         "mamba_completion_refresh",
+        "resume_prefill_checkpoint",
         "kda_spec_single_state",
         "qwen_vl_video_wrapper",
-        "cross_node_symm_mem",
     ]
 
 

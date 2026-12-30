@@ -298,6 +298,16 @@ class ArcticClientConfig(BaseModel):
     log_prob_job_id: JobId | None = None
 
     @model_validator(mode="after")
+    def _check_cortex_has_no_log_prob(self) -> Self:
+        if isinstance(self.backend, CortexConfig) and (self.log_prob_gpus > 0 or self.log_prob_job_id is not None):
+            raise ValueError(
+                "Cortex has no log-prob sub-job; set log_prob_gpus=0 and leave log_prob_job_id unset. "
+                "Policy log-probs use the training forward. Reference-model log-probs (KL to a frozen "
+                "reference) are not available on Cortex. See docs/cortex-integration.md."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_backend_supports_peft(self) -> Self:
         if (
             self.training.peft is not None
@@ -363,8 +373,6 @@ class ArcticClientConfig(BaseModel):
         subs: list[dict[str, Any]] = []
         if self.sampling_gpus > 0:
             subs.append(self._cortex_inference_sub_job("sampling", self.sampling_gpus))
-        if self.log_prob_gpus > 0:
-            subs.append(self._cortex_inference_sub_job("log_probability", self.log_prob_gpus))
         if self.training_gpus > 0:
             subs.append(self._cortex_training_sub_job())
         return subs

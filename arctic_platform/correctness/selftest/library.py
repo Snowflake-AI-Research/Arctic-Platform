@@ -23668,7 +23668,6 @@ def _local_cortex_shutdown_gateway(monkeypatch):
         segments = {
             "training": "training",
             "sampling": "sampling",
-            "log_probability": "log_prob",
         }
         return {
             "job_id": "owned-parent",
@@ -23696,7 +23695,6 @@ def _local_cortex_shutdown_gateway(monkeypatch):
             model_name="Qwen/Qwen3-8B",
             training_gpus=4 if "training" in roles else 0,
             sampling_gpus=1 if "sampling" in roles else 0,
-            log_prob_gpus=1 if "log_probability" in roles else 0,
             training_job_id="owned-parent:training:0" if reconnect else None,
             backend=CortexConfig(base_url=base_url, poll_timeout=1.0, request_timeout=10.0, max_retries=3),
         )
@@ -23776,7 +23774,7 @@ def test_local_cortex_shutdown_cancel_ack_waits_for_every_owned_child_before_clo
     _local_cortex_shutdown_gateway, native
 ):
     state, job, create = _local_cortex_shutdown_gateway
-    transport, original = create(native=native, roles=("training", "sampling", "log_probability"))
+    transport, original = create(native=native, roles=("training", "sampling"))
     mixed = job(child_status="cancelled")
     mixed["sub_jobs"][1]["status"] = "pending"
     state.polls = [job(child_status="running"), mixed, job()]
@@ -23894,7 +23892,7 @@ def test_local_cortex_shutdown_close_failure_preserves_cancellation_error_and_ow
     _local_cortex_shutdown_gateway, monkeypatch
 ):
     state, _, create = _local_cortex_shutdown_gateway
-    transport, original = create(native=True, roles=("training", "sampling", "log_probability"))
+    transport, original = create(native=True, roles=("training", "sampling"))
     primary = aiohttp.ClientConnectionError("owned cancellation failed")
     state.error = primary
     close = transport._close_session
@@ -23915,7 +23913,7 @@ def test_local_cortex_shutdown_close_failure_preserves_cancellation_error_and_ow
     assert transport._local_shutdown_parent is None and transport._local_shutdown_children == {}
     notes = str(caught.value) + "\n" + "\n".join(caught.value.__notes__)
     assert "cancellation was not verified" in notes and "owned-parent" in notes
-    for role in ("training", "sampling", "log_prob"):
+    for role in ("training", "sampling"):
         assert f"owned-parent:{role}:0" in notes
     assert "HTTP session closure also failed: RuntimeError: owned session close failed" in notes
 
@@ -31023,6 +31021,21 @@ def test_rl_checks_weight_sync_agreement_passes():
     assert failed == []
     assert metrics["sent_elements"] == metrics["trainer_elements"] == 10
     assert metrics["sampler_ranks"] == 2
+
+
+@pytest.mark.parametrize("omitted", [False, True])
+def test_rl_checks_weight_sync_omitted_tower(omitted):
+    sync = _rl_checks_sync()
+    for rank in range(2):
+        record = _rl_checks_rank(sync, rank)
+        record["received"]["a.weight"]["destinations"] = []
+        if omitted:
+            record["received"]["a.weight"]["omitted_tower"] = True
+        del record["destinations"]["a.weight"]
+
+    failed, metrics = rl_weight_sync.judge(sync)
+    assert metrics["sampler_dropped"] == (0 if omitted else 2)
+    assert len(failed) == (0 if omitted else 2)
 
 
 @pytest.mark.parametrize(

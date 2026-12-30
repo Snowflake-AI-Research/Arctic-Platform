@@ -509,6 +509,11 @@ def _patch_deepspeed_ep_checkpoints(engine_type) -> None:
         )
         if len(parameters) == 0:
             return original_load(self, *args, **kwargs)
+        if self.load_universal_checkpoint():
+            # DeepSpeed applies no parameters from a universal copy's module state, only persistent buffers: each EP
+            # rank's experts come from the fp32 master weights, which also rewrite the low-precision weights. No expert shard
+            # is injected, so none is required.
+            return original_load(self, *args, **kwargs)
         local_state = {}
         legacy_parameters = {}
         restore_legacy_masters = False
@@ -770,6 +775,8 @@ def build_iter_full_hf_weights(model: nn.Module):
         raise RuntimeError(f"build_iter_full_hf_weights requires {model_type.__name__}.convert_layer_to_hf")
     # Bound from the instance so a family whose layer mapping depends on its config can read it.
     convert_layer_to_hf = model.convert_layer_to_hf
+    # A family whose export layout quantizes a weight (Inkling 2 MXFP8 experts) encodes it before the gather.
+    device_encoder = getattr(model, "export_device_encoder", None) or (lambda name: None)
 
     import deepspeed.utils.groups as ds_groups
     import torch.distributed as dist
@@ -855,12 +862,24 @@ def build_iter_full_hf_weights(model: nn.Module):
             names.update(layer_state)
         return frozenset(names)
 
+    def device_encoded(name: str, tensor: torch.Tensor) -> dict[str, torch.Tensor] | None:
+        """``name`` and its ``*_scale`` encoded on the tensor's own device, when the export layout asks for it."""
+        encoder = device_encoder(name.replace("._checkpoint_wrapped_module", ""))
+        if encoder is None:
+            return None
+        values, scales = encoder(tensor.detach())
+        return {name: values, name + "_scale": scales}
+
     def iterator(*, include_skipped: bool = False):
         is_master = not dist.is_initialized() or dist.get_rank() == 0
         by_layer, skipped_parameter_ids = selected_layers(include_skipped)
         ordered_layers = ([-1] if -1 in by_layer else []) + sorted(index for index in by_layer if index >= 0)
+        logger = get_logger()
+        totals = {"encode": 0.0, "gather": 0.0, "send": 0.0, "bytes": 0}
+        sync_start = time.perf_counter()
         for index in ordered_layers:
             layer_state: dict[str, torch.Tensor] = {}
+            encode_seconds = gather_seconds = 0.0
             for name, tensor in by_layer[index]:
                 if hasattr(tensor, "group_name") and getattr(tensor, "allreduce", True) is False:
                     ep_group = ds_groups._get_expert_parallel_group(tensor.group_name)
@@ -874,24 +893,87 @@ def build_iter_full_hf_weights(model: nn.Module):
                             layer_state[name] = full
                         del full
                         continue
-                    full = _gather_ep_weight_to_cpu(
-                        tensor, ep_group, is_master=is_master, max_gather_bytes=_EXPORT_GATHER_BYTES
-                    )
-                    if is_master:
-                        layer_state[name] = full
+                    started = time.perf_counter()
+                    # Quantize the local experts on their own GPU so only FP8 values and uint8 scales are gathered.
+                    pieces = device_encoded(name, tensor) or {name: tensor}
+                    _synchronize(tensor)
+                    encode_seconds += time.perf_counter() - started
+                    started = time.perf_counter()
+                    for piece_name, piece in pieces.items():
+                        full = _gather_ep_weight_to_cpu(
+                            piece, ep_group, is_master=is_master, max_gather_bytes=_EXPORT_GATHER_BYTES
+                        )
+                        if is_master:
+                            layer_state[piece_name] = full
+                        del full
+                    del pieces
+                    gather_seconds += time.perf_counter() - started
                 elif is_master:
-                    layer_state[name] = tensor.data
+                    started = time.perf_counter()
+                    layer_state.update(device_encoded(name, tensor.data) or {name: tensor.data})
+                    encode_seconds += time.perf_counter() - started
 
             if not is_master:
                 continue
             layer_state = {
                 name.replace("._checkpoint_wrapped_module", ""): tensor for name, tensor in layer_state.items()
             }
+            started = time.perf_counter()
             convert_layer_to_hf(layer_state, index)
-            yield from layer_state.items()
+            encode_seconds += time.perf_counter() - started
+            layer_bytes = sum(tensor.numel() * tensor.element_size() for tensor in layer_state.values())
+            send_seconds = 0.0
+            for item in layer_state.items():
+                started = time.perf_counter()
+                yield item
+                # The consumer sends (or writes) each tensor before asking for the next one.
+                send_seconds += time.perf_counter() - started
+            totals["encode"] += encode_seconds
+            totals["gather"] += gather_seconds
+            totals["send"] += send_seconds
+            totals["bytes"] += layer_bytes
+            logger.info(
+                "Weight export layer %d: encode %.1fs, gather %.1fs, send %.1fs, %.1f MiB",
+                index,
+                encode_seconds,
+                gather_seconds,
+                send_seconds,
+                layer_bytes / 2**20,
+            )
+        if is_master:
+            logger.info(
+                "Weight export done: %d layers in %.1fs (encode %.1fs, gather %.1fs, send %.1fs), %.2f GiB",
+                len(ordered_layers),
+                time.perf_counter() - sync_start,
+                totals["encode"],
+                totals["gather"],
+                totals["send"],
+                totals["bytes"] / 2**30,
+            )
 
     setattr(iterator, "weight_names", weight_names)
     return iterator
+
+
+def _configure_fp32_swiglu_gate_grad(model: nn.Module, *, use_sonicmoe: bool) -> None:
+    from arctic_platform.model.implementations.moe.layers.moe import BCFeedForward
+    from arctic_platform.model.implementations.moe.layers.moe import FeedForward
+    from arctic_platform.model.implementations.moe.layers.moe import GroupedExperts
+    from arctic_platform.model.implementations.moe.layers.moe import MoE
+
+    modules = tuple(model.modules())
+    supported = (BCFeedForward, FeedForward, GroupedExperts)
+    if use_sonicmoe:
+        raise ValueError("fp32_swiglu_gate_grad does not support SonicMoE")
+    if any(isinstance(m, MoE) and not isinstance(m.experts, GroupedExperts) for m in modules):
+        raise ValueError("fp32_swiglu_gate_grad does not support this model's expert implementation")
+    if not any(isinstance(m, GroupedExperts) for m in modules):
+        raise ValueError("fp32_swiglu_gate_grad requires gated grouped experts")
+    if any(isinstance(m, supported) and m.fp8_block_size is not None for m in modules):
+        raise ValueError("fp32_swiglu_gate_grad does not support FP8 experts")
+    for module in modules:
+        if isinstance(module, supported):
+            module.fp32_swiglu_gate_grad = True
 
 
 def setup_model_local_no_train(
@@ -911,6 +993,8 @@ def setup_model_local_no_train(
         device=torch.device("meta"),
         dtype=adapter.dtype_map[config.optimization_dtype],
     )
+    if getattr(config, "fp32_swiglu_gate_grad", False):
+        _configure_fp32_swiglu_gate_grad(model, use_sonicmoe=config.moe_use_sonicmoe)
     adapter.configure_moe_ep_backend(model, config)
     adapter.configure_family_backend(config)
 
@@ -1048,6 +1132,12 @@ def load_moe_model(
     )
     maybe_use_fixed_order_row_sum(model, options.model_dump())
     return model
+
+
+def _synchronize(tensor: torch.Tensor) -> None:
+    """Wait for ``tensor``'s device, so a timing covers its queued kernels."""
+    if tensor.is_cuda:
+        torch.cuda.synchronize(tensor.device)
 
 
 def _gather_ep_weight_to_cpu(

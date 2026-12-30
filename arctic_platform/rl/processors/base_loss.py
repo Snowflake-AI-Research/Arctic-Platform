@@ -25,10 +25,12 @@ from collections.abc import Sequence
 from typing import Any
 
 from arctic_platform.common.registry import BATCHING_CALLBACK_ATTR
+from arctic_platform.common.registry import DECLARED_PER_SAMPLE_KEYS
 from arctic_platform.common.registry import LOSS_CAPABILITIES_ATTR
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import METRICS_CALLBACK_ATTR
 from arctic_platform.common.registry import MODEL_CALL_COUNT_CALLBACK_ATTR
+from arctic_platform.common.registry import MODEL_FORWARD_CALLBACK_ATTR
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import VALIDATION_CALLBACK_ATTR
 from arctic_platform.common.registry import resolve_fn
@@ -40,6 +42,8 @@ REQUIRES_ALIGNED_TOKEN_LOGPROBS = "requires_aligned_token_logprobs"
 REQUIRES_TOKEN_LOGPROBS = "requires_token_logprobs"
 PRESERVES_EXPLICIT_LOSS_SCALE_CONFIG = "preserves_explicit_loss_scale_config"
 CONTEXT_WINS_LOSS_SCALE = "context_wins_loss_scale"
+# The model takes padded ``[B, ...]`` rows as sent: run_pipeline neither packs nor unpads the batch.
+REQUIRES_PADDED_ROWS = "requires_padded_rows"
 _LOSS_OBJECT_KEY = "_arctic_platform_loss_object"
 
 
@@ -80,11 +84,18 @@ class BaseLoss(ABC, metaclass=RegistryMeta):
 
     name: str
     capabilities: frozenset[str] = frozenset()
+    # Batch leaves holding one entry per row (``[B, ...]``), never per token. Packing leaves them whole whatever their
+    # shape (``common.registry.DECLARED_PER_SAMPLE_KEYS``, registered with the class).
+    per_sample_keys: frozenset[str] = frozenset()
 
     @classmethod
     def _validate_subclass(cls) -> None:
         if inspect.isabstract(cls):
             raise RegistryValidationError(f"{cls.__name__} must implement the abstract loss method.")
+        keys = cls.per_sample_keys
+        if not isinstance(keys, frozenset) or not all(isinstance(key, str) and key for key in keys):
+            raise RegistryValidationError(f"{cls.__name__}.per_sample_keys must be a frozenset of leaf names.")
+        DECLARED_PER_SAMPLE_KEYS.update(keys)
 
     def batching_callback(self, request: dict) -> None:
         """Amend one whole request before data/sequence-parallel sharding."""
@@ -190,6 +201,17 @@ class _LegacyLossAdapter(BaseLoss):
         callback = getattr(self._loss_fn, MODEL_CALL_COUNT_CALLBACK_ATTR, None)
         if callback is not None:
             callback(model_call_counts, config)
+
+    def model_forward_callback(
+        self,
+        model_kwargs: dict,
+        context: dict,
+        config: dict,
+        output_keys: list[str],
+    ) -> None:
+        callback = getattr(self._loss_fn, MODEL_FORWARD_CALLBACK_ATTR, None)
+        if callback is not None:
+            callback(model_kwargs, context, config, output_keys)
 
     def metrics_callback(self, worker_metrics: Sequence[dict], metrics: dict) -> None:
         callback = getattr(self._loss_fn, METRICS_CALLBACK_ATTR, None)

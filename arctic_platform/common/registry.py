@@ -29,6 +29,7 @@ BATCHING_CALLBACK_ATTR = "_arctic_batching_callback"
 VALIDATION_CALLBACK_ATTR = "_arctic_validation_callback"
 PACKED_LOSS_REDUCTION_ATTR = "_arctic_packed_loss_reduction"
 MODEL_CALL_COUNT_CALLBACK_ATTR = "_arctic_model_call_count_callback"
+MODEL_FORWARD_CALLBACK_ATTR = "_arctic_model_forward_callback"
 METRICS_CALLBACK_ATTR = "_arctic_metrics_callback"
 SUMMED_METRICS_ATTR = "_arctic_summed_metrics"
 LOSS_CAPABILITIES_ATTR = "_arctic_loss_capabilities"
@@ -40,6 +41,13 @@ LOSS_CAPABILITIES_ATTR = "_arctic_loss_capabilities"
 # context survives to the reduction. Names must therefore stay globally unique,
 # which the loss-fn prefixes already enforce.
 DECLARED_SUMMED_METRICS: Set[str] = set()
+
+# Batch leaves a registered loss class declared per-sample (``BaseLoss.per_sample_keys``): one entry per row,
+# ``[B, ...]``, never per token. A flat union for the same reason: ``pack_microbatch`` and ``pad_packed_microbatch``
+# run where no loss is in hand (dss dispatch packs before any loss callback), and read these names so that a leaf
+# whose leading dimensions happen to read as ``[B, S]`` is not flattened as tokens. The names are reserved for
+# every loss.
+DECLARED_PER_SAMPLE_KEYS: Set[str] = set()
 
 # Built-in public names. ``register_*`` may add more; colliding a public name
 # with a *different* callable raises. ``_``-prefixed names are test-only and
@@ -100,6 +108,11 @@ def is_declared_summed_metric(name: str) -> bool:
     return name in DECLARED_SUMMED_METRICS
 
 
+def is_declared_per_sample_key(name: str) -> bool:
+    """Whether some registered loss class declared the batch leaf *name* per-sample."""
+    return name in DECLARED_PER_SAMPLE_KEYS
+
+
 def register_loss_fn(
     name: str,
     *,
@@ -107,6 +120,7 @@ def register_loss_fn(
     validation_callback: Callable | None = None,
     packed_loss_reduction: Callable | None = None,
     model_call_count_callback: Callable | None = None,
+    model_forward_callback: Callable | None = None,
     metrics_callback: Callable | None = None,
     summed_metrics: Iterable[str] = (),
 ):
@@ -118,6 +132,10 @@ def register_loss_fn(
     passes ``[gradient_accumulation_steps()]``, the same on every rank, so its
     check agrees across ranks. ``run_pipeline(pack=True)`` passes only its local
     token-budget microbatch count, which depends on that rank's data.
+
+    ``model_forward_callback`` is ``BaseLoss.model_forward_callback`` for a
+    function loss: it amends the model kwargs and names the extra model outputs
+    the loss reads.
 
     ``metrics_callback`` derives objective-owned response metrics after generic
     worker aggregation.
@@ -149,6 +167,10 @@ def register_loss_fn(
             existing = getattr(fn, MODEL_CALL_COUNT_CALLBACK_ATTR, None)
             if existing is not None and existing is not model_call_count_callback:
                 raise ValueError(f"refusing to replace model_call_count_callback on registered {name!r}")
+        if model_forward_callback is not None:
+            existing = getattr(fn, MODEL_FORWARD_CALLBACK_ATTR, None)
+            if existing is not None and existing is not model_forward_callback:
+                raise ValueError(f"refusing to replace model_forward_callback on registered {name!r}")
         if metrics_callback is not None:
             existing = getattr(fn, METRICS_CALLBACK_ATTR, None)
             if existing is not None and existing is not metrics_callback:
@@ -164,6 +186,8 @@ def register_loss_fn(
             setattr(fn, PACKED_LOSS_REDUCTION_ATTR, packed_loss_reduction)
         if model_call_count_callback is not None:
             setattr(fn, MODEL_CALL_COUNT_CALLBACK_ATTR, model_call_count_callback)
+        if model_forward_callback is not None:
+            setattr(fn, MODEL_FORWARD_CALLBACK_ATTR, model_forward_callback)
         if metrics_callback is not None:
             setattr(fn, METRICS_CALLBACK_ATTR, metrics_callback)
         if declared:

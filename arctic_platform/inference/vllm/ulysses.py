@@ -44,14 +44,19 @@ class UlyssesModelConfig(ArcticPatch[ModelConfig]):
     _orig_get_layers_start_end_indices = ModelConfig.get_layers_start_end_indices
 
     def get_num_kv_heads(self: ModelConfig,
-                         parallel_config: ParallelConfig) -> int:
-        num_kv_heads = self._orig_get_num_kv_heads(parallel_config)
+                         parallel_config: ParallelConfig, arch_config=None) -> int:
+        num_kv_heads = self._orig_get_num_kv_heads(parallel_config, arch_config)
+        if arch_config is not None:
+            return num_kv_heads
         sp_size = parallel_config.ulysses_sequence_parallel_size
         return max(1, num_kv_heads // sp_size)
 
     def get_num_attention_heads(self: ModelConfig,
-                                parallel_config: ParallelConfig) -> int:
-        num_heads = self._orig_get_num_attention_heads(parallel_config)
+                                parallel_config: ParallelConfig, arch_config=None) -> int:
+        num_heads = self._orig_get_num_attention_heads(parallel_config, arch_config)
+        # The Transformers backend passes layer geometry to Attention, which shards it below.
+        if arch_config is not None:
+            return num_heads
         sp_size = parallel_config.ulysses_sequence_parallel_size
         return max(1, num_heads // sp_size)
 
@@ -251,13 +256,13 @@ class UlyssesAttention(ArcticPatch[Attention]):
             return self._orig_forward(query, key, value, **kwargs)
 
         # prepare
-        q = query.view(-1, self.sp_size, self.num_heads * self.head_size)
+        q = query.reshape(-1, self.sp_size, self.num_heads * self.head_size)
         if self.is_kv_replicated:
-            k = key.view(-1, self.sp_size // self.replication_factor, self.head_size).repeat_interleave(self.replication_factor, dim=1)
-            v = value.view(-1, self.sp_size // self.replication_factor, self.head_size).repeat_interleave(self.replication_factor, dim=1)
+            k = key.reshape(-1, self.sp_size // self.replication_factor, self.head_size).repeat_interleave(self.replication_factor, dim=1)
+            v = value.reshape(-1, self.sp_size // self.replication_factor, self.head_size).repeat_interleave(self.replication_factor, dim=1)
         else:
-            k = key.view(-1, self.sp_size, self.num_kv_heads * self.head_size)
-            v = value.view(-1, self.sp_size, self.num_kv_heads * self.head_size)
+            k = key.reshape(-1, self.sp_size, self.num_kv_heads * self.head_size)
+            v = value.reshape(-1, self.sp_size, self.num_kv_heads * self.head_size)
 
         # pack
         qkv = torch.cat((q, k, v), dim=-1).transpose(0, 1).reshape(

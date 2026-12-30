@@ -255,6 +255,7 @@ def save_expert_shards(engine, tag_dir: str) -> None:
     ``expert_parallel_layout.json``, with the same content.
     """
     import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
 
     items, ep_rank, _ = expert_params_and_ranks(engine)
     ep_size, edp_ranks = expert_data_parallel_ranks(engine)
@@ -270,14 +271,16 @@ def save_expert_shards(engine, tag_dir: str) -> None:
     # neither stage every local expert on the host (``.cpu()`` on every parameter) nor write whole ZeRO flat
     # buffers (``torch.save`` of the parameters: each bf16 ``.data`` is a view of a per-group flat buffer, and
     # torch.save copies and writes every backing storage whole). The archive is laid out first from never-written
-    # host placeholders without their bytes. Each parameter is then copied to the host alone, written at its slot,
-    # flushed to disk and dropped from the page cache before the next one, so each rank holds at most one tensor
-    # in anonymous memory and one tensor of dirty pages.
+    # fake CPU tensors without allocating their storage: real empty tensors are filled under deterministic mode
+    # and would materialize every local expert on the host. Each parameter is then copied to the host alone at its
+    # slot, written there, flushed to disk and dropped from the page cache before the next one, so each rank holds at
+    # most one tensor in anonymous memory and one tensor of dirty pages.
     # An exception removes ``.partial``; a kill (an OOM killer's SIGKILL) can leave it behind, but the final name only
     # ever appears, by rename, on a complete shard.
-    layout = {name: torch.empty(p.shape, dtype=p.dtype) for name, p in items}
     try:
-        with torch.serialization.skip_data():
+        with FakeTensorMode():
+            layout = {name: torch.empty(p.shape, dtype=p.dtype, device="cpu") for name, p in items}
+        with torch.serialization.skip_data(materialize_fake_tensors=True):
             torch.save(layout, partial)
         del layout
         offsets = _shard_slot_offsets(partial)

@@ -41,12 +41,16 @@ class Inkling2Options(BaseModel):
     deepep_num_sms: int = Field(20, gt=0, multiple_of=2)
     reduce_dtype: Literal["bfloat16", "float32"] = "float32"
     moe_use_grouped_mm: bool = True
+    freeze_moe_router: bool = Field(False, description="Freeze every MoE layer's router (top-k gate).")
     deepep_token_chunk_size: int | None = Field(None, gt=0)
     attention_query_chunk_size: int = Field(2048, gt=0, multiple_of=128)
     fused_lm_head_token_chunk_size: int | Literal["disabled"] = "disabled"
     fused_cross_entropy: Literal[False] = False
     fp32_lm_head: bool = False
     ac_config: ActivationCheckpointConfig | None = None
+    # What the hf weight export (sync and weights-only save) emits. "mxfp8", the official checkpoint layout, is the
+    # only one vLLM serves (its Inkling 2 loader refuses BF16 experts); "bf16" saves only Arctic can load back.
+    weight_export_layout: Literal["bf16", "mxfp8"] = "mxfp8"
 
     @field_validator("fused_lm_head_token_chunk_size")
     @classmethod

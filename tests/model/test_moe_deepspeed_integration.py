@@ -349,6 +349,7 @@ def _make_ep_checkpoint_engine(monkeypatch):
 
     class Engine:
         partition_weights = False
+        universal = False
 
         def __init__(self):
             self.module = FixtureMoE()
@@ -360,6 +361,9 @@ def _make_ep_checkpoint_engine(monkeypatch):
 
         def zero_optimization_partition_weights(self):
             return self.partition_weights
+
+        def load_universal_checkpoint(self):
+            return self.universal
 
         def zero_load_from_fp32_weights(self):
             return True
@@ -431,7 +435,9 @@ def _make_ep_checkpoint_engine(monkeypatch):
             self.calls.append(
                 ("load", load_module_strict, load_optimizer_states, load_lr_scheduler_states, load_module_only)
             )
-            self.load_module_state_dict(self.saved_checkpoint, load_module_strict, custom_load_fn)
+            # As DeepSpeed, a universal load applies no module state.
+            if not self.universal:
+                self.load_module_state_dict(self.saved_checkpoint, load_module_strict, custom_load_fn)
             return "loaded", dict(tag=tag)
 
         def load_checkpoint(
@@ -1057,6 +1063,31 @@ def test_ep_checkpoint_legacy_dense_fallback_for_ep_one(ep_checkpoint_engine, tm
         with pytest.raises(FileNotFoundError, match="neither a rank-local shard nor compatible dense expert"):
             engine._load_checkpoint(tmp_path, "legacy")
     assert not hasattr(engine, "_ap_ep_legacy_parameters")
+
+
+@pytest.mark.parametrize("optimizer_states", [False, True])
+def test_ep_checkpoint_universal_load_requires_no_expert_or_zero_file(
+    ep_checkpoint_engine, tmp_path, optimizer_states
+):
+    """A universal copy has neither file; the load goes to DeepSpeed with its arguments unchanged."""
+    engine = ep_checkpoint_engine
+    # Every expert optimized, so with optimizer states the non-universal load below reaches the legacy ZeRO-master
+    # check; without them it needs the AP shard.
+    engine.module.frozen.requires_grad_(True)
+    engine.universal = True
+    loaded = engine.load_checkpoint(
+        tmp_path,
+        "universal",
+        load_module_strict=False,
+        load_optimizer_states=optimizer_states,
+        load_lr_scheduler_states=False,
+    )
+    assert loaded[0] == "loaded"
+    assert engine.calls == [("load", False, optimizer_states, False, False)]
+    engine.universal = False
+    missing = "this rank's ZeRO optimizer file" if optimizer_states else "missing its rank-local shard"
+    with pytest.raises(FileNotFoundError, match=missing):
+        engine.load_checkpoint(tmp_path, "universal", load_optimizer_states=optimizer_states)
 
 
 @pytest.mark.parametrize("optimizer_states", [False, True])

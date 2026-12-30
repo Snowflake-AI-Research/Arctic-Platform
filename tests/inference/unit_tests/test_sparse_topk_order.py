@@ -57,7 +57,7 @@ def glm_metadata(decode):
         num_decode_tokens=2 * decode,
         num_prefills=2 * (not decode),
         decode=decodes if decode else None,
-        prefill=None if decode else SimpleNamespace(max_prefill_seq_len=2054, chunks=[chunk]),
+        prefill=None if decode else SimpleNamespace(max_prefill_seq_len=2054, chunks=[chunk], shardq_gather_indices=None),
     )
 
 
@@ -82,10 +82,17 @@ def test_glm_pool_order(monkeypatch, decode, dcp):
         if world_size > 1:
             dst.copy_(selected)
 
-    monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", lambda *args: torch.zeros(2, 514))
+    monkeypatch.setattr(sparse_indexer, "fp8_fp4_mqa_logits", lambda *args, **kwargs: torch.zeros(2, 514))
     monkeypatch.setattr(sparse_indexer, "fp8_fp4_paged_mqa_logits", lambda *args, **kwargs: torch.zeros(2, 514))
     monkeypatch.setattr(torch.ops._C, "top_k_per_row_prefill", lambda _, lo, hi, dst, *a: emit(dst), raising=False)
-    monkeypatch.setattr(sparse_indexer, "get_indexer_topk", lambda backend: lambda logits, lens, n, dst, *a: emit(dst))
+    class Topk:
+        def __call__(self, logits, lens, n, dst, *args):
+            emit(dst)
+
+        def forward_prefill(self, logits, starts, ends, dst, *args):
+            emit(dst)
+
+    monkeypatch.setattr(sparse_indexer, "get_indexer_topk", lambda backend: Topk())
     monkeypatch.setattr(sparse_indexer, "_merge_dcp_topk_global", merge)
     workspace = SimpleNamespace(get_simultaneous=lambda *specs: [torch.empty(s, dtype=d) for s, d in specs])
     monkeypatch.setattr(sparse_indexer, "current_workspace_manager", lambda: workspace)
@@ -94,7 +101,7 @@ def test_glm_pool_order(monkeypatch, decode, dcp):
     monkeypatch.setattr(sparse_indexer, "get_forward_context", lambda: context)
     short = torch.full((2051,), -1, dtype=torch.int32)
     short[:4] = torch.arange(4)
-    short[2048] = 4
+    short[4] = 4
     for selected in selections():
         buffer = torch.zeros(2, 2051, dtype=torch.int32)
         sparse_indexer.sparse_attn_indexer_kpool(
@@ -119,6 +126,19 @@ def test_glm_pool_order(monkeypatch, decode, dcp):
             cp_kv_cache_interleave_size=4,
         )
         torch.testing.assert_close(buffer, torch.stack([expected_tokens(), short]))
+
+
+def test_glm_specialized_decode_sorts_before_deferring():
+    from vllm.models.glm5next.nvidia.specialized_decode.kpool import KpoolStage
+
+    apply_required_vllm_patches()
+    stage = KpoolStage.__new__(KpoolStage)
+    stage.pool_buffer = torch.tensor([[7, -1, 3, 0]], dtype=torch.int32)
+    stage.pending = None
+    positions = torch.tensor([31], dtype=torch.int32)
+    stage.defer(stage.pool_buffer, positions, 4)
+    assert stage.pending[0] is stage.pool_buffer
+    torch.testing.assert_close(stage.pending[0], torch.tensor([[0, 3, 7, -1]], dtype=torch.int32))
 
 
 @pytest.mark.parametrize("decode", [False, True], ids=["prefill", "decode"])

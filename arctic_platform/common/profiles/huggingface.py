@@ -32,6 +32,9 @@ beta gate.
 ``numerics.fp32_residual`` maps to ``loader_options.fp32_residual``, which is off by default, experimental, and
 accepted only with ``fp32_parity`` on. It keeps the residual stream of the patched dense forward in fp32 between
 decoder layers, so under full activation checkpointing each boundary after the first holds an fp32 residual.
+
+The loader rejects expert parallelism, but it loads Hugging Face MoE models without it; ``moe.freeze_router`` maps to
+``patches.freeze_moe_router``, which freezes each sparse block's ``gate`` (or ``router``) and fails on a dense model.
 """
 
 from __future__ import annotations
@@ -58,6 +61,7 @@ def register(registry: Registry) -> None:
             "compile.fullgraph",
             "peft",
             "zorro_train",
+            "moe.freeze_router",
         ],
         unsupported={
             "numerics.row_invariant_projections": "this loader does not install the projection pad",
@@ -77,7 +81,11 @@ def register(registry: Registry) -> None:
             ),
         },
         not_applicable={
-            "moe.*": "the huggingface loader rejects expert parallelism and has no expert options",
+            "moe.grouped_mm": "the huggingface loader runs the model's own expert modules and has no expert options",
+            "moe.sonicmoe": "the huggingface loader runs the model's own expert modules and has no expert options",
+            "moe.comm_backend": "the huggingface loader rejects expert parallelism",
+            "moe.comm_sms": "the huggingface loader rejects expert parallelism",
+            "moe.comm_token_chunk": "the huggingface loader rejects expert parallelism",
         },
         registry=registry,
     )

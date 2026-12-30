@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 import torch
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -171,10 +169,6 @@ class WorkerPatch(ArcticPatch[Worker]):
                 buf.data.copy_(state[key])
 
     def sleep(self, level: int = 1) -> None:
-        from vllm.distributed.kv_transfer import has_kv_transfer_group, get_kv_transfer_group
-
-        torch.accelerator.synchronize()
-        discardable = self._discardable_parameters(self.model_runner.model) if level == 2 else set()
         if level == 2:
             draft = self.model_runner.get_draft_model()
             self._sleep_saved_drafter_state = (
@@ -182,16 +176,7 @@ class WorkerPatch(ArcticPatch[Worker]):
                 if draft is not None else {}
             )
             self._sleep_level = 2
-        if has_kv_transfer_group():
-            get_kv_transfer_group().unregister_kv_caches()
-        cache = getattr(self.model_runner, "extensible_kv_cache", None)
-        if cache is not None:
-            cache.release_physical()
-        self.sleep_mode_backend.suspend(discardable)
-        if self.vllm_config.model_config.enable_nccl_comm_suspend:
-            from vllm.distributed.parallel_state import suspend_device_comms
-            suspend_device_comms()
-        torch.accelerator.synchronize()
+        self._orig_sleep(level=level)
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         self._orig_wake_up(tags=tags)
@@ -280,10 +265,3 @@ def apply_arctic_patches():
     if envs.ARCTIC_FP32_LM_HEAD:
         set_fp32_lm_head_enabled(True)
     apply_fp32_lm_head_patches()
-
-    # kvcached prefix-cache patches (only when kvcached autopatch is active).
-    if os.environ.get("KVCACHED_AUTOPATCH", "").lower() in ("1", "true"):
-        from arctic_platform.inference.vllm.kvcached.patches import (
-            apply_kvcached_prefix_cache_patches,
-        )
-        apply_kvcached_prefix_cache_patches()

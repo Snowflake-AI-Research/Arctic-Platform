@@ -57,6 +57,14 @@ CASES = {
         False,
         LEVELS,
     ),
+    # Token 0 (A = +1) and token 1 (A = -3) fall by 0.23 in probability, past the limit whatever their sign; the rise of
+    # token 2 is kept.
+    "probability fall": (
+        dict(prob_fall_mask_max=0.05),
+        torch.tensor([-1.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        False,
+        LEVELS,
+    ),
     # Row 0 has a mean log ratio of 0.2, above the 0.1 bound, but it is cut across two SP ranks and only the first
     # window sees the offsets (0.4 there, 0 on the second), so the second window drops its tokens only if the statistic
     # is summed over the SP group.
