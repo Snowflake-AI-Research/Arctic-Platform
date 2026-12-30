@@ -21,6 +21,8 @@ logger = logging.getLogger("arctic_platform.inference.server")
 
 WEIGHT_SYNC_STRATEGIES = {"pause", "drain", "skip", "hotswap"}
 WEIGHT_SYNC_PAUSE_MODES = {"keep", "abort"}
+# The vLLM pause a strategy puts on the engines, which callers may reach past the scheduler.
+_STRATEGY_ENGINE_PAUSE = {"drain": "wait", "skip": "abort"}
 _DEFAULT_WORKER_SHUTDOWN_CONCURRENCY = 64
 _SYNCED_LORA_ADAPTER_ID = 1
 
@@ -1110,23 +1112,37 @@ class ReplicaPool:
             raise RuntimeError("ReplicaPool not initialized")
 
         async with self._stream_lifecycle():
-            while len(self._workers) > target_count:
-                idx = len(self._workers) - 1
+            # All at once, so a caller that refetches the available replicas after
+            # one is killed never retries on another that is about to go.
+            marked = [
+                idx for idx in range(target_count, len(self._workers))
+                if self._scheduler.is_worker_available(idx)
+            ]
+            for idx in marked:
                 self._scheduler.mark_worker_unavailable(idx)
-                try:
-                    await self._scheduler.abort_streams(worker_idx=idx)
-                    await self._scheduler.drain_worker(idx)
-                finally:
-                    worker = self._workers.pop()
-                    if len(self._slots) > len(self._workers):
-                        self._slots.pop()
+            try:
+                while len(self._workers) > target_count:
+                    idx = len(self._workers) - 1
                     try:
-                        ray.kill(worker)
-                    except Exception:
-                        logger.warning("Failed to kill removed worker %d", idx, exc_info=True)
+                        await self._scheduler.abort_streams(worker_idx=idx)
+                        await self._scheduler.drain_worker(idx)
                     finally:
-                        self._scheduler.remove_last_worker()
-                    logger.info(f"Scaled down: removed worker {idx}")
+                        worker = self._workers.pop()
+                        if len(self._slots) > len(self._workers):
+                            self._slots.pop()
+                        try:
+                            ray.kill(worker)
+                        except Exception:
+                            logger.warning("Failed to kill removed worker %d", idx, exc_info=True)
+                        finally:
+                            self._scheduler.remove_last_worker()
+                        logger.info(f"Scaled down: removed worker {idx}")
+            except BaseException:
+                # The replicas a failed scale-down never reached stay in the pool.
+                for idx in marked:
+                    if idx < len(self._workers):
+                        self._scheduler.mark_worker_available(idx)
+                raise
 
     async def scale_up(self, target_count: int) -> None:
         """Add workers until *target_count* are running.
@@ -1532,9 +1548,13 @@ class ReplicaPool:
                 self._scheduler.pause()
                 await self._scheduler.drain()
             try:
+                # Calls sent straight to the workers bypass the scheduler's drain;
+                # preempting them lets the reset succeed while they run.
                 results = await asyncio.gather(
                     *[
-                        worker.reset_prefix_cache.remote(timeout_s, retry_interval_s)
+                        worker.reset_prefix_cache.remote(
+                            timeout_s, retry_interval_s, reset_running_requests=drain
+                        )
                         for worker in self._workers
                     ],
                     return_exceptions=True,
@@ -1740,8 +1760,10 @@ class ReplicaPool:
 
           - **pause**: pause scheduler admission, pause vLLM generation,
             sync, reset prefix cache, resume.
-          - **drain**: pause scheduler, wait for in-flight to finish, sync, resume.
-          - **skip**: mark workers unavailable, cancel in-flight, sync, re-enable.
+          - **drain**: pause scheduler and vLLM generation (``wait``), so
+            in-flight requests finish, sync, resume.
+          - **skip**: mark workers unavailable, cancel in-flight, pause vLLM
+            generation (``abort``), sync, re-enable.
           - **hotswap**: sync while serving continues. Unsafe during active generation.
 
         With **pause** and ``pause_mode="keep"``, the pause also clears the
@@ -1749,9 +1771,9 @@ class ReplicaPool:
         ``ModelConfig.clear_cache_on_weight_sync`` is true (the default). A
         request can force clearing on but not off; a run opts out by setting
         ``clear_cache_on_weight_sync: false`` in its ``vllm_config``. Other
-        pause modes use ``clear_cache`` as given, and the other strategies
-        issue no pause. The response's ``clear_cache`` is the value sent to
-        the workers' pause, or ``False`` when no pause was issued.
+        pause modes use ``clear_cache`` as given, and drain and skip never
+        clear it. The response's ``clear_cache`` is the value sent to the
+        workers' pause for **pause**, and ``False`` otherwise.
         """
         self._validate_weight_sync_strategy(strategy, pause_mode)
         self._check_model_id(model_id)
@@ -1787,6 +1809,7 @@ class ReplicaPool:
             scheduler_paused = False
             skipped_workers = False
             generation_paused = False
+            engines_paused = False
             pause_clear_cache = False
             weight_update_started = False
             update_succeeded = False
@@ -1814,6 +1837,11 @@ class ReplicaPool:
                 elif effective_strategy == "skip":
                     for i in range(n):
                         self._scheduler.cancel_worker_inflight(i)
+                if effective_strategy in _STRATEGY_ENGINE_PAUSE:
+                    await self._pause_generation_for_weight_sync(
+                        _STRATEGY_ENGINE_PAUSE[effective_strategy], False
+                    )
+                    engines_paused = True
 
                 tp = self.tp_size
                 replica_to_group: dict[int, dict[str, Any]] = {}
@@ -1873,11 +1901,21 @@ class ReplicaPool:
                             "Weight sync failed after vLLM generation was paused; "
                             "leaving scheduler and workers paused for operator recovery."
                         )
-                elif scheduler_paused and can_restore_scheduling and not scheduler_was_paused:
-                    self._scheduler.resume()
-                if skipped_workers and can_restore_scheduling:
-                    for index in available_workers:
-                        self._scheduler.mark_worker_available(index)
+                else:
+                    if engines_paused and not can_restore_scheduling:
+                        logger.error(
+                            "Weight sync failed after vLLM generation was paused; "
+                            "leaving scheduler and workers paused for operator recovery."
+                        )
+                    try:
+                        if engines_paused and can_restore_scheduling:
+                            await self._resume_workers()
+                    finally:
+                        if scheduler_paused and can_restore_scheduling and not scheduler_was_paused:
+                            self._scheduler.resume()
+                        if skipped_workers and can_restore_scheduling:
+                            for index in available_workers:
+                                self._scheduler.mark_worker_available(index)
 
 
             per_worker = [
@@ -1938,6 +1976,7 @@ class ReplicaPool:
             scheduler_paused = False
             skipped_workers = False
             generation_paused = False
+            engines_paused = False
             pause_clear_cache = False
             weight_update_started = False
             update_succeeded = False
@@ -1965,6 +2004,11 @@ class ReplicaPool:
                 elif effective_strategy == "skip":
                     for i in range(n):
                         self._scheduler.cancel_worker_inflight(i)
+                if effective_strategy in _STRATEGY_ENGINE_PAUSE:
+                    await self._pause_generation_for_weight_sync(
+                        _STRATEGY_ENGINE_PAUSE[effective_strategy], False
+                    )
+                    engines_paused = True
 
                 self._updating_workers = set(range(n))
                 weight_update_started = True
@@ -1996,11 +2040,21 @@ class ReplicaPool:
                             f"{fail_label} failed after vLLM generation was paused; "
                             "leaving scheduler and workers paused for operator recovery."
                         )
-                elif scheduler_paused and can_restore_scheduling and not scheduler_was_paused:
-                    self._scheduler.resume()
-                if skipped_workers and can_restore_scheduling:
-                    for index in available_workers:
-                        self._scheduler.mark_worker_available(index)
+                else:
+                    if engines_paused and not can_restore_scheduling:
+                        logger.error(
+                            f"{fail_label} failed after vLLM generation was paused; "
+                            "leaving scheduler and workers paused for operator recovery."
+                        )
+                    try:
+                        if engines_paused and can_restore_scheduling:
+                            await self._resume_workers()
+                    finally:
+                        if scheduler_paused and can_restore_scheduling and not scheduler_was_paused:
+                            self._scheduler.resume()
+                        if skipped_workers and can_restore_scheduling:
+                            for index in available_workers:
+                                self._scheduler.mark_worker_available(index)
 
             per_worker = [
                 {"status": "error", "message": str(r)} if isinstance(r, Exception) else r
@@ -2189,6 +2243,25 @@ class ReplicaPool:
             t0 = time.time()
             n = len(self._workers)
 
+            tp = self.tp_size
+            replica_to_group: dict[int, dict[str, Any]] = {}
+            for g in groups:
+                base_port = g["master_port"]
+                for rid in g["replica_ids"]:
+                    replica_to_group[rid] = {
+                        "master_addr": g["master_addr"],
+                        "master_port": base_port + rid * tp,
+                        "world_size": 2,
+                        "rank_offset": 1,
+                    }
+            unassigned = [i for i in range(n) if i not in replica_to_group]
+            if unassigned:
+                raise RuntimeError(
+                    f"Replica {unassigned[0]} not assigned to any group. "
+                    f"Groups cover replicas: "
+                    f"{[g['replica_ids'] for g in groups]}"
+                )
+
             scheduler_was_paused = self._scheduler.paused
             available_workers = [
                 index for index in range(n)
@@ -2212,6 +2285,8 @@ class ReplicaPool:
                 elif strategy == "skip":
                     for i in range(n):
                         self._scheduler.cancel_worker_inflight(i)
+                if strategy in _STRATEGY_ENGINE_PAUSE:
+                    await self._pause_generation_for_weight_sync(_STRATEGY_ENGINE_PAUSE[strategy], False)
             except BaseException:
                 if strategy == "drain" and not scheduler_was_paused:
                     self._scheduler.resume()
@@ -2220,27 +2295,9 @@ class ReplicaPool:
                         self._scheduler.mark_worker_available(index)
                 raise
 
-            tp = self.tp_size
-            replica_to_group: dict[int, dict[str, Any]] = {}
-            for g in groups:
-                base_port = g["master_port"]
-                for rid in g["replica_ids"]:
-                    replica_to_group[rid] = {
-                        "master_addr": g["master_addr"],
-                        "master_port": base_port + rid * tp,
-                        "world_size": 2,
-                        "rank_offset": 1,
-                    }
-
             tasks = []
             for i, worker in enumerate(self._workers):
-                gcfg = replica_to_group.get(i)
-                if gcfg is None:
-                    raise RuntimeError(
-                        f"Replica {i} not assigned to any group. "
-                        f"Groups cover replicas: "
-                        f"{[g['replica_ids'] for g in groups]}"
-                    )
+                gcfg = replica_to_group[i]
                 tasks.append(
                     worker.sync_spec_weights.remote(
                         gcfg["master_addr"], gcfg["master_port"],
@@ -2251,11 +2308,15 @@ class ReplicaPool:
 
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            if strategy == "drain" and not scheduler_was_paused:
-                self._scheduler.resume()
-            elif strategy == "skip":
-                for index in available_workers:
-                    self._scheduler.mark_worker_available(index)
+            try:
+                if strategy in _STRATEGY_ENGINE_PAUSE:
+                    await self._resume_workers()
+            finally:
+                if strategy == "drain" and not scheduler_was_paused:
+                    self._scheduler.resume()
+                elif strategy == "skip":
+                    for index in available_workers:
+                        self._scheduler.mark_worker_available(index)
 
             per_worker = [
                 {"status": "error", "message": str(r)}

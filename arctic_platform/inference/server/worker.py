@@ -1411,8 +1411,8 @@ class InferenceWorker(StreamingWorkerMixin):
         mode: str = "keep",
         clear_cache: bool = False,
     ) -> dict[str, Any]:
-        if mode not in {"keep", "abort"}:
-            raise ValueError(f"Unknown pause_generation mode: {mode!r}. Use: keep, abort")
+        if mode not in {"keep", "wait", "abort"}:
+            raise ValueError(f"Unknown pause_generation mode: {mode!r}. Use: keep, wait, abort")
         if self.state != WorkerLifecycleState.READY or self.llm is None:
             return {"status": "skipped", "reason": f"state={self.state.value}"}
         await self.llm.pause_generation(mode=mode, clear_cache=clear_cache)
@@ -1448,7 +1448,13 @@ class InferenceWorker(StreamingWorkerMixin):
         self,
         timeout_s: float = 0.0,
         retry_interval_s: float = 0.1,
+        reset_running_requests: bool = False,
     ) -> dict[str, Any]:
+        """Reset the engine's prefix cache, retrying until ``timeout_s``.
+
+        With ``reset_running_requests``, vLLM preempts the running requests, which
+        recompute their KV cache afterwards, so the first attempt succeeds.
+        """
         if self.state != WorkerLifecycleState.READY or self.llm is None:
             return {
                 "status": "skipped",
@@ -1460,7 +1466,7 @@ class InferenceWorker(StreamingWorkerMixin):
         attempts = 0
         while True:
             attempts += 1
-            reset_ok = bool(await self.llm.reset_prefix_cache())
+            reset_ok = bool(await self.llm.reset_prefix_cache(reset_running_requests=reset_running_requests))
             logger.info(
                 "Worker %d reset prefix cache: ok=%s attempts=%d",
                 os.getpid(),
