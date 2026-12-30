@@ -39,6 +39,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import traceback
 import uuid
@@ -120,6 +121,10 @@ _STRIPPED_HEADERS = frozenset(
 )
 
 
+# The task names a Hub job accepts. Some datasets also list archives (``....tar.gz``), which jobs refuse.
+_TASK_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*")
+
+
 class HubError(RuntimeError):
     """Harbor Hub refused a call, or the run can't use Hub as configured."""
 
@@ -131,6 +136,10 @@ class HubError(RuntimeError):
     def refused(self) -> bool:
         """Hub answered with a final no, such as a bad config or an organization out of credits."""
         return self.status is not None and 400 <= self.status < 500
+
+
+class RewardNameError(HubError):
+    """The dataset's verifiers report several scores, and none of them is the reward."""
 
 
 def hub_api_key() -> str:
@@ -348,10 +357,16 @@ class HarborHub:
             manifest = await self.request("GET", f"packages/{org}/{package}/versions/{version}/manifest")
         except HubError as exc:
             raise HubError(f"Harbor Hub has no dataset {dataset!r} visible to this key: {exc}", exc.status) from exc
-        tasks = [
-            (f"{item['organization_name']}/{item['task_name']}", f"sha256:{item['content_hash']}")
-            for item in manifest.get("tasks") or []
-        ]
+        tasks, refused = [], []
+        for item in manifest.get("tasks") or []:
+            name = f"{item.get('organization_name') or ''}/{item.get('task_name')}"
+            runnable = _TASK_NAME.fullmatch(name) and not name.endswith(".tar.gz")
+            (tasks if runnable else refused).append((name, f"sha256:{item.get('content_hash')}"))
+        if refused:
+            problem = f"Harbor Hub refuses {len(refused)} of {dataset}'s tasks for their names, like {refused[0][0]!r}"
+            if not tasks:
+                raise HubError(f"{problem}.")
+            logger.warning("%s; leaving them out.", problem)
         if not tasks:
             raise HubError(f"Harbor Hub dataset {dataset!r} has no tasks.")
         return tasks
@@ -648,6 +663,8 @@ class HubRollout:
     error: str | None = None
     links: dict[str, str] = field(default_factory=dict)
     messages: list[dict[str, Any]] = field(default_factory=list)
+    # Its verifier did score it, but on several counts without saying which is the reward.
+    reward_unnamed: bool = False
 
 
 @dataclass(frozen=True)
@@ -777,12 +794,13 @@ class HubRunner:
         reward = trial_reward(rewards)
         if row.get("state") == "finished" and reward is not None:
             return HubRollout(episodes, reward, rewards, links=links, messages=messages)
-        if len(rewards) > 1 and "reward" not in rewards:
+        unnamed = len(rewards) > 1 and "reward" not in rewards
+        if unnamed:
             cause = f"its verifier reported {', '.join(sorted(rewards))} and none is named reward"
         else:
             cause = str(row.get("error_type") or row.get("state"))
         error = f"Hub rollout {rollout_id} ended without a reward ({cause}). See {links['hub_url']}"
-        return HubRollout(episodes, None, error=error, links=links, messages=messages)
+        return HubRollout(episodes, None, error=error, links=links, messages=messages, reward_unnamed=unnamed)
 
     async def _run_job(self, group: HubGroup, n: int, name: str) -> list[HubRollout]:
         if self._connector is None or self._connector.done():
@@ -862,7 +880,9 @@ class HubRunner:
         rollouts = [rollout for group in graded for rollout, _ in group]
         if all(rollout.reward is None for rollout in rollouts):
             first = next(rollout.error for rollout in rollouts if rollout.error)
-            raise HubError(f"Harbor Hub graded no rollout of {name}:\n{first}")
+            # Running the tasks again can't change what their verifiers report.
+            kind = RewardNameError if any(rollout.reward_unnamed for rollout in rollouts) else HubError
+            raise kind(f"Harbor Hub graded no rollout of {name}:\n{first}")
         return graded
 
     def _grade_group(self, rollouts: list[HubRollout]) -> list[Grade]:

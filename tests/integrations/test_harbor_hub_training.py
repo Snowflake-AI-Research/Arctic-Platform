@@ -19,6 +19,7 @@ from __future__ import annotations
 import concurrent.futures
 import itertools
 import json
+import os
 import types
 
 import pytest
@@ -30,6 +31,7 @@ from arctic_platform.client.transports.cortex import CortexTransport
 from arctic_platform.integrations.harbor import training as train
 from arctic_platform.integrations.harbor.hub import HubError
 from arctic_platform.integrations.harbor.hub import HubRollout
+from arctic_platform.integrations.harbor.hub import RewardNameError
 from arctic_platform.integrations.harness.episodes import Episode
 from arctic_platform.integrations.harness.generator import Grade
 
@@ -196,6 +198,22 @@ def test_a_step_hub_graded_none_of_runs_again(tmp_path):
         )
 
 
+def test_scores_without_a_named_reward_stop_the_run_at_once(tmp_path):
+    class _Unnamed:
+        calls = 0
+
+        def submit(self, groups, name):
+            self.calls += 1
+            future = concurrent.futures.Future()
+            future.set_exception(RewardNameError("its verifier reported accuracy, style and none is named reward"))
+            return future
+
+    runner = _Unnamed()
+    with pytest.raises(RewardNameError):
+        train.run_groups(runner, [("org/task", "")], 2, "arctic-step1", tmp_path, retry_delays_s=(0,))
+    assert runner.calls == 1
+
+
 def test_only_numeric_cortex_metrics_are_kept():
     fwd_bwd = dict(metrics=dict(entropy=0.5, rank=0, skipped=True, shape=[1, 2]))
     assert train.cortex_metrics(fwd_bwd, dict(metrics=None)) == {"cortex/entropy": 0.5, "cortex/rank": 0.0}
@@ -278,8 +296,8 @@ def test_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
     backend = CortexConfig(base_url="http://localhost:1")
     fresh = train.build_client_config(train.HubTrainingConfig(), backend)
     assert "load_optimizer_states" not in fresh.to_cortex()[-1]["training_config"]
-    started = train.HubTrainingConfig(start_from=train.Checkpoint(job="j", checkpoint="cp_1"))
-    training = train.build_client_config(started, backend).to_cortex()[-1]["training_config"]
+    training = train.build_client_config(train.HubTrainingConfig(), backend, load_optimizer=False).to_cortex()[-1]
+    training = training["training_config"]
     assert training["load_optimizer_states"] is False
 
 
@@ -318,8 +336,9 @@ def test_a_catalog_job_syncs_its_adapter_or_its_full_weights():
 
 def test_a_catalog_job_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
     job = _catalog_job()
-    config = train.HubTrainingConfig(start_from=train.Checkpoint(job="j", checkpoint="cp_1"))
-    (training, _) = train.build_client_config(config, CortexConfig(base_url="http://x"), job).to_cortex()
+    backend = CortexConfig(base_url="http://x")
+    client = train.build_client_config(train.HubTrainingConfig(), backend, job, load_optimizer=False)
+    (training, _) = client.to_cortex()
     assert training["training_config"]["load_optimizer_states"] is False
     assert job == _catalog_job()
 
@@ -331,6 +350,100 @@ def test_the_cortex_job_outlasts_a_hub_queue_unless_the_connection_says_otherwis
     train.run("org/data", config, CortexConfig(base_url="http://localhost:1"), check=True)
     train.run("org/data", config, CortexConfig(base_url="http://localhost:1", idle_timeout_seconds=600), check=True)
     assert [backend.idle_timeout_seconds for backend in planned] == [5400, 600]
+
+
+class _Runner:
+    """Grades every group half right, and remembers which tasks each training step ran."""
+
+    def __init__(self):
+        self.trained = {}
+
+    def submit(self, groups, name):
+        if "eval" not in name:
+            self.trained[name] = [group.task for group in groups]
+        future = concurrent.futures.Future()
+        future.set_result([[_graded(float(i % 2), [_episode([1], [2])]) for i in range(g.n)] for g in groups])
+        return future
+
+
+class _TrainingClient:
+    """Saves checkpoints until step ``dies_after``, then fails its next training step."""
+
+    def __init__(self, dies_after=None):
+        self.transport = types.SimpleNamespace(job_id="job-1")
+        self.steps, self.dies_after = 0, dies_after
+
+    def sync_weights(self):
+        self.steps += 1
+
+    def save_checkpoint(self):
+        return dict(checkpoint_id=f"cp_{self.steps}")
+
+
+@pytest.fixture
+def fake_step(monkeypatch):
+    def step(client, *args, **kwargs):
+        if client.steps == client.dies_after:
+            raise RuntimeError("the Cortex job died")
+        return dict(avg_loss=0.0), {}
+
+    monkeypatch.setattr(train, "train_step", step)
+
+
+def _run_loop(run_dir, config, client, done=0):
+    run_dir.mkdir(exist_ok=True)
+    settings = dict(dataset="org/data", **config.model_dump(mode="json"))
+    (run_dir / "config.json").write_text(json.dumps(settings))
+    tasks = [(f"org/t{i}", "") for i in range(7)]
+    plan = types.SimpleNamespace(dataset="org/data", train_tasks=tasks, eval_tasks=[("org/held-out", "")])
+    runner = _Runner()
+    try:
+        train.train(config, client, runner, 0, plan, run_dir, done=done)
+    except RuntimeError:
+        pass
+    return runner.trained
+
+
+def test_a_resumed_run_trains_the_steps_the_crash_cost_and_no_others(tmp_path, fake_step):
+    config = train.HubTrainingConfig(num_eval_tasks=1, groups_per_batch=2, group_size=2, max_steps=8, save_every=3)
+    whole = _run_loop(tmp_path / "whole", config, _TrainingClient())
+
+    run_dir = tmp_path / "crashed"
+    before = _run_loop(run_dir, config, _TrainingClient(dies_after=5))
+    progress = train.saved_progress(run_dir, "org/data", config)
+    assert (progress.step, progress.checkpoint.checkpoint) == (3, "cp_3")
+    train.set_aside_after(run_dir, progress)
+    after = _run_loop(run_dir, config, _TrainingClient(), done=progress.step)
+
+    assert list(after) == [f"arctic-step{step}" for step in range(4, 9)]
+    assert {**before, **after} == whole
+    assert [json.loads(row)["step"] for row in (run_dir / "metrics.jsonl").open()] == list(range(9))
+    # The rollouts of the steps that ran twice are kept, apart from the run's own.
+    assert {path.name for path in run_dir.glob("set-aside/*/*")} == {"step_4", "step_5", "step_6"}
+
+
+def test_a_run_that_stopped_before_its_first_checkpoint_starts_over(tmp_path, fake_step):
+    config = train.HubTrainingConfig(num_eval_tasks=1, groups_per_batch=2, group_size=2, max_steps=8, save_every=3)
+    _run_loop(tmp_path / "run", config, _TrainingClient(dies_after=1))
+    train.set_aside_after(tmp_path / "run", train.saved_progress(tmp_path / "run", "org/data", config))
+    assert (tmp_path / "run/metrics.jsonl").read_text() == ""
+    assert not list((tmp_path / "run/trajectories").iterdir())
+    assert {path.name for path in (tmp_path / "run").glob("set-aside/*/*")} >= {"step_0", "step_1"}
+
+
+def test_only_the_same_run_can_be_resumed_and_only_once_it_stopped(tmp_path):
+    config = train.HubTrainingConfig()
+    assert train.saved_progress(tmp_path, "org/data", config) == train.Progress()
+    _run_loop(tmp_path, config.model_copy(update={"max_steps": 0}), _TrainingClient())
+    # Training longer is the same run; training on other data, or at another rate, isn't.
+    assert train.saved_progress(tmp_path, "org/data", config).step == 0
+    with pytest.raises(ValueError, match="dataset, learning_rate changed"):
+        train.saved_progress(tmp_path, "org/other", config.model_copy(update={"learning_rate": 1e-3}))
+    (tmp_path / "pid").write_text(str(os.getpid()))
+    with pytest.raises(ValueError, match="is still running"):
+        train.saved_progress(tmp_path, "org/data", config)
+    with pytest.raises(ValueError, match="already holds a run"):
+        train.run("org/data", config, CortexConfig(base_url="http://x"), tmp_path)
 
 
 class _Plan:

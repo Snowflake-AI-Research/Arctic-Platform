@@ -66,7 +66,7 @@ def _lines(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
 
 
-def _status(run_dir: Path) -> str:
+def run_status(run_dir: Path) -> str:
     pid_path = run_dir / "pid"
     if not pid_path.exists():
         return "not started"
@@ -122,7 +122,7 @@ def summarize(run_dir: Path) -> dict[str, Any]:
         dataset=config.get("dataset"),
         model_name=config.get("model_name"),
         changed_settings={k: v for k, v in config.items() if k in defaults and defaults[k] != v},
-        status=_status(run_dir),
+        status=run_status(run_dir),
         step=steps[-1]["step"] if steps else None,
         max_steps=config.get("max_steps"),
         cortex_job=job_path.read_text(encoding="utf-8").strip() if job_path.exists() else None,
