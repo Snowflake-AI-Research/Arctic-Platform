@@ -1,0 +1,680 @@
+# Copyright 2025 Snowflake Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""RL on a Harbor Hub dataset, trained on Cortex Training, from one JSON file of settings.
+
+    ct train --harbor-hub-dataset reasoning-gym/reasoning-gym-easy --config config.json
+
+Without the Cortex Training CLI, with the connection in the ``ARCTIC_CORTEX_*`` variables:
+
+    python -m arctic_platform.integrations.harbor.training --harbor-hub-dataset ORG/NAME --config config.json
+
+Harbor Hub runs each task's sandbox, agent, and verifier. The agent's model
+calls come back over Hub's relay to a local OpenAI-compatible proxy, which
+samples them from the Cortex job and keeps the sampled tokens. Each step runs
+``group_size`` rollouts of ``groups_per_batch`` tasks and trains on their
+tokens, weighted by each rollout's reward minus its group's mean.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import difflib
+import json
+import logging
+import os
+import random
+import re
+import signal
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from pydantic import BaseModel
+from pydantic import ConfigDict
+from pydantic import Field
+from pydantic import ValidationError
+from pydantic import model_validator
+
+from arctic_platform.client import ArcticClientConfig
+from arctic_platform.client import ArcticRLClient
+from arctic_platform.client import AsyncArcticRLClient
+from arctic_platform.client import CortexConfig
+from arctic_platform.client.training_loop import TrainSequence
+from arctic_platform.client.training_loop import client_config
+from arctic_platform.client.training_loop import collate
+from arctic_platform.client.training_loop import running_client
+from arctic_platform.client.training_loop import sequence_from_rollout
+from arctic_platform.client.training_loop import train_step
+from arctic_platform.integrations.harbor.hub import HubError
+from arctic_platform.integrations.harbor.hub import HubGroup
+from arctic_platform.integrations.harbor.hub import HubRollout
+from arctic_platform.integrations.harbor.hub import HubRunner
+from arctic_platform.integrations.harbor.hub import HubSettings
+from arctic_platform.integrations.harbor.hub import dataset_tasks
+from arctic_platform.integrations.harbor.hub import preflight
+from arctic_platform.integrations.harbor.hub import save_rollout
+from arctic_platform.integrations.harness.episodes import training_sequences
+from arctic_platform.integrations.harness.generator import Grade
+from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
+
+logger = logging.getLogger(__name__)
+
+Task = tuple[str, str]
+GradedGroup = list[tuple[HubRollout, Grade]]
+
+# Cortex returns about 18 bytes per token of a step's batch and refuses a response over 128 MiB, but only after
+# provisioning the GPUs and running the step.
+_RESPONSE_BYTES_PER_TOKEN = 18
+_RESPONSE_CAP_BYTES = 128 * 1024 * 1024
+# Waits before rerunning a step Hub graded none of, as in an outage longer than Hub's own request retries.
+_STEP_RETRY_DELAYS_S = (60.0, 300.0)
+# A save's result names its checkpoint only inside the stage path.
+_CHECKPOINT_ID = re.compile(r"/checkpoints/(cp_[0-9a-fA-F-]+)/")
+
+
+class Checkpoint(BaseModel):
+    """A checkpoint a Cortex job saved, such as a line of a run's ``checkpoints.jsonl``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job: str
+    checkpoint: str
+
+
+class HubTrainingConfig(BaseModel):
+    """Every setting of a run. A config file holds any of them; the rest keep these defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Held-out evaluation: num_eval_tasks of the dataset's tasks, or every task of eval_dataset.
+    num_eval_tasks: int = Field(0, ge=0)
+    eval_dataset: str | None = None
+    # Tasks left out of training and evaluation, by name. The held-out tasks are drawn before these are removed, so
+    # the rest of the held-out set stays the same.
+    exclude_tasks: list[str] = []
+
+    # The Hub agent, which must call the OpenAI Chat Completions API, and the Hub organization billed (default: your
+    # personal workspace).
+    harbor_agent: str = "pi"
+    harbor_organization: str | None = None
+    max_turns: int = Field(10, ge=1)
+    # Scales each task's agent timeout, which is usually set for a fast API model.
+    agent_timeout_multiplier: float = Field(2.0, gt=0)
+    # Hub's relay refuses model calls once about 130 are pending; whole jobs wait for room under this cap.
+    max_concurrent_rollouts: int = Field(64, ge=1)
+    enable_thinking: bool = False
+
+    model_name: str = "Qwen/Qwen3.5-4B"
+    # Start from these weights instead of model_name's: a run directory (its last checkpoint) or a job's checkpoint.
+    # The optimizer starts fresh.
+    start_from: str | Checkpoint | None = None
+    # 0 trains the full weights. Targets are all-linear or comma-separated module names.
+    lora_rank: int = Field(32, ge=0)
+    lora_target_modules: str = "all-linear"
+    learning_rate: float = Field(5e-5, gt=0)
+    training_gpus: int = Field(2, ge=1)
+    sampling_gpus: int = Field(4, ge=1)
+    # Cortex reclaims a job after this long without a call, which is all the time Hub can queue rollouts without
+    # sampling, and how long a driver killed with `kill -9` leaves its GPUs held.
+    idle_timeout_minutes: int = Field(120, ge=5, le=10080)
+
+    groups_per_batch: int = Field(8, ge=1)
+    # Each rollout is scored against its group's mean, so a group needs two.
+    group_size: int = Field(8, ge=2)
+    max_steps: int = Field(50, ge=0)
+    # Tokens per model call, and per training sequence (a rollout's whole conversation).
+    max_tokens: int = Field(4096, ge=1)
+    max_seq_len: int = Field(32768, ge=1)
+    # 0 turns evaluation off; otherwise it runs before training, every eval_every steps, and after the last.
+    eval_every: int = Field(5, ge=0)
+    eval_group_size: int = Field(2, ge=1)
+    # 0 saves only after the last step.
+    save_every: int = Field(10, ge=0)
+    # Orders the training tasks. The held-out tasks don't depend on it, so held-out reward compares across runs.
+    seed: int = 0
+
+    wandb_project: str | None = None
+    wandb_name: str | None = None
+
+    @property
+    def lora(self) -> tuple[int, str | list[str] | None]:
+        """``(rank, target modules)`` as Cortex reports a job's adapter; ``(0, None)`` for full weights."""
+        if self.lora_rank == 0:
+            return 0, None
+        targets = self.lora_target_modules
+        return self.lora_rank, targets if targets == "all-linear" else targets.split(",")
+
+    @model_validator(mode="after")
+    def _refuse_what_would_fail_on_the_gpus(self) -> HubTrainingConfig:
+        if self.max_tokens >= self.max_seq_len:
+            raise ValueError(f"max_tokens ({self.max_tokens}) must be below max_seq_len ({self.max_seq_len})")
+        response_bytes = self.groups_per_batch * self.group_size * self.max_seq_len * _RESPONSE_BYTES_PER_TOKEN
+        if response_bytes > _RESPONSE_CAP_BYTES:
+            raise ValueError(
+                f"{self.groups_per_batch} x {self.group_size} sequences of up to {self.max_seq_len} tokens can "
+                "exceed Cortex's 128 MiB response cap; lower groups_per_batch, group_size, or max_seq_len"
+            )
+        if self.eval_dataset and self.num_eval_tasks:
+            raise ValueError("hold out num_eval_tasks or name an eval_dataset, not both")
+        if self.max_steps == 0 and not ((self.num_eval_tasks or self.eval_dataset) and self.eval_every):
+            raise ValueError("max_steps=0 only evaluates the model; set num_eval_tasks or eval_dataset")
+        return self
+
+
+def load_config(path: str | Path) -> HubTrainingConfig:
+    """The settings in the JSON file at ``path``. Raises ValueError naming every setting that is wrong."""
+    try:
+        raw = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read the config {path}: {exc}") from None
+    if not isinstance(raw, dict):
+        raise ValueError(f"the config {path} must hold a JSON object of settings")
+    try:
+        return HubTrainingConfig.model_validate(raw)
+    except ValidationError as exc:
+        problems = "\n".join(f"  {_describe(error)}" for error in exc.errors())
+        raise ValueError(f"the config {path} has settings Cortex can't train with:\n{problems}") from None
+
+
+def _describe(error: dict) -> str:
+    name = ".".join(str(part) for part in error["loc"])
+    if error["type"] == "extra_forbidden":
+        close = difflib.get_close_matches(name, HubTrainingConfig.model_fields, n=1)
+        return f"{name}: not a setting" + (f"; did you mean {close[0]}?" if close else "")
+    message = error["msg"].removeprefix("Value error, ")
+    return f"{name}: {message}" if name else message
+
+
+def default_run_dir(dataset: str) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return Path.home() / "harbor-hub-runs" / f"{dataset.replace('/', '-').replace('@', '-')}-{stamp}"
+
+
+def split_tasks(tasks: list[Task], num_eval_tasks: int) -> tuple[list[Task], list[Task]]:
+    """``(train, eval)``, holding out the same ``num_eval_tasks`` tasks on every run, whatever its seed."""
+    shuffled = list(tasks)
+    random.Random(0).shuffle(shuffled)
+    held_out, train = shuffled[:num_eval_tasks], shuffled[num_eval_tasks:]
+    if not train:
+        raise ValueError(
+            f"holding out {num_eval_tasks} eval tasks leaves none of {len(tasks)} to train on; lower num_eval_tasks"
+        )
+    return train, held_out
+
+
+def without(tasks: list[Task], excluded: list[str]) -> list[Task]:
+    """``tasks`` but those named in ``excluded``, by ``org/name`` or ``name``."""
+    names = {name for name, _ in tasks} | {name.rsplit("/", 1)[-1] for name, _ in tasks}
+    if unknown := sorted(set(excluded) - names):
+        raise ValueError(f"exclude_tasks names tasks the dataset doesn't have: {', '.join(unknown)}")
+    drop = set(excluded)
+    return [(name, ref) for name, ref in tasks if name not in drop and name.rsplit("/", 1)[-1] not in drop]
+
+
+def batches(tasks: list[Task], size: int, seed: int) -> Iterator[list[Task]]:
+    """Endless batches of ``size`` tasks, in a fresh shuffle on every pass over ``tasks``."""
+    rng = random.Random(seed)
+    order: list[Task] = []
+    while True:
+        while len(order) < size:
+            order += rng.sample(tasks, len(tasks))
+        yield order[:size]
+        order = order[size:]
+
+
+def sequences_for(groups: list[GradedGroup]) -> list[TrainSequence]:
+    """One sequence per rollout, with its reward minus its group's mean as the advantage.
+
+    Rollouts of a group with equal rewards are kept at advantage 0: the loss
+    averages over the step's tokens, so dropping them would scale the update
+    with the number of groups solved or failed outright. A rollout the runner
+    masked out adds no sequence.
+    """
+    sequences = []
+    for group in groups:
+        rewards = [grade.reward for _, grade in group]
+        mean = sum(rewards) / len(rewards)
+        for rollout, grade in group:
+            if grade.exhausted:
+                continue
+            for prompt, response, mask in training_sequences(rollout.episodes, step_wise=False):
+                if any(mask):
+                    sequences.append(sequence_from_rollout(prompt, response, grade.reward - mean, loss_mask=mask))
+    return sequences
+
+
+def grpo_processing(global_batch_size: int) -> dict:
+    """Cortex's clipped GRPO loss, averaged over the step's tokens."""
+    return dict(
+        # The loss needs per-token log-probs, and Cortex refuses to rebuild them from packed windows.
+        post=["compute_logprobs"],
+        loss_fn="grpo",
+        config=dict(eps_clip=0.2, loss_agg_mode="token-mean", entropy_coeff=0.0, global_batch_size=global_batch_size),
+    )
+
+
+def rollout_metrics(prefix: str, groups: list[GradedGroup]) -> dict[str, float]:
+    rewards = [rollout.reward for group in groups for rollout, _ in group if rollout.reward is not None]
+    total = sum(len(group) for group in groups)
+    return {
+        f"{prefix}/reward": sum(rewards) / len(rewards),
+        f"{prefix}/solved": sum(reward >= 1.0 for reward in rewards) / len(rewards),
+        f"{prefix}/graded": len(rewards) / total,
+    }
+
+
+def cortex_metrics(*results: dict) -> dict[str, float]:
+    """The numeric metrics Cortex reported for a step, under ``cortex/``."""
+    return {
+        f"cortex/{name}": float(value)
+        for result in results
+        for name, value in (result.get("metrics") or {}).items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+
+
+def build_client_config(config: HubTrainingConfig, backend: CortexConfig) -> ArcticClientConfig:
+    rank, targets = config.lora
+    worker: dict[str, Any] = {"attn_implementation": "flash_attention_3", "enable_gradient_checkpointing": True}
+    if config.start_from is not None:
+        # A checkpoint's optimizer state only loads at the GPU count it was saved with.
+        worker["load_optimizer_states"] = False
+    return client_config(
+        backend=backend,
+        model_name=config.model_name,
+        max_seq_len=config.max_seq_len,
+        seed=config.seed,
+        dtype="bfloat16",
+        training_gpus=config.training_gpus,
+        sampling_gpus=config.sampling_gpus,
+        gpu_memory_utilization=0.8,
+        lora_rank=rank,
+        lora_target_modules=targets or "all-linear",
+        ds_config={
+            "train_batch_size": config.training_gpus,
+            "train_micro_batch_size_per_gpu": 1,
+            "gradient_accumulation_steps": 1,
+            "zero_optimization": {"stage": 2},
+            "bf16": {"enabled": True},
+            "gradient_clipping": 1.0,
+            "optimizer": {
+                "type": "AdamW",
+                "params": {"lr": config.learning_rate, "betas": [0.9, 0.999], "weight_decay": 0.01},
+            },
+        },
+        ds_worker_config=worker,
+    )
+
+
+def checkpoint_id(saved: dict) -> str:
+    """The id of the checkpoint a save returned, as ``start_from`` and Cortex's checkpoint list name it."""
+    if saved.get("checkpoint_id"):
+        return saved["checkpoint_id"]
+    if match := _CHECKPOINT_ID.search(str(saved.get("stage_path", ""))):
+        return match.group(1)
+    raise ValueError(f"Cortex saved a checkpoint without naming it: {saved}")
+
+
+def resolve_start(start_from: str | Checkpoint) -> Checkpoint:
+    """The checkpoint ``start_from`` names: itself, or the last one in a run directory's ``checkpoints.jsonl``."""
+    if isinstance(start_from, Checkpoint):
+        return start_from
+    path = Path(start_from).expanduser() / "checkpoints.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    if not lines:
+        raise ValueError(f"start_from: {path} lists no checkpoints; is {start_from} a finished run's directory?")
+    return Checkpoint.model_validate_json(lines[-1])
+
+
+def check_cortex(backend: CortexConfig, config: HubTrainingConfig) -> str:
+    """Check, without requesting GPUs, that Cortex accepts the connection and ``start_from`` fits this run."""
+    from arctic_platform.client.requests import get_job_request
+    from arctic_platform.client.requests import list_checkpoints_request
+    from arctic_platform.client.requests import list_jobs_request
+    from arctic_platform.client.transports.cortex import CortexTransport
+
+    transport = CortexTransport(backend)
+    try:
+        transport.call(list_jobs_request("RUNNING"))
+        if config.start_from is None:
+            return f"Cortex accepts the connection to {backend.database}.{backend.schema_}."
+        start = resolve_start(config.start_from)
+        try:
+            job = transport.call(get_job_request(start.job))
+            saved = transport.call(list_checkpoints_request(start.job))
+        except aiohttp.ClientResponseError as exc:
+            raise ValueError(f"start_from: Cortex has no job {start.job} in this schema ({exc.status})") from None
+        if start.checkpoint not in {item.get("checkpoint_id") for item in saved}:
+            raise ValueError(f"start_from: job {start.job} has no checkpoint {start.checkpoint}")
+        training = next(
+            (sub for sub in job.get("sub_jobs") or [] if str(sub.get("job_type")).lower() == "training"), None
+        )
+        if training is None:
+            raise ValueError(f"start_from: job {start.job} has no training sub-job")
+        if training.get("model_name") != config.model_name:
+            raise ValueError(
+                f"start_from: checkpoint {start.checkpoint} is of {training.get('model_name')}; set model_name to it"
+            )
+        peft = (training.get("training_config") or {}).get("peft_config") or {}
+        saved_lora = (peft.get("r", 0), peft.get("target_modules")) if peft else (0, None)
+        if saved_lora != config.lora:
+            raise ValueError(
+                f"start_from: checkpoint {start.checkpoint} was trained with lora_rank={saved_lora[0]} "
+                f"lora_target_modules={saved_lora[1]}; set the same"
+            )
+        return f"Cortex accepts the connection, and checkpoint {start.checkpoint} of job {start.job} fits this run."
+    except aiohttp.ClientResponseError as exc:
+        raise ValueError(f"Cortex refused the connection ({exc.status}: {exc.message})") from None
+    finally:
+        transport.shutdown()
+
+
+class MetricsLog:
+    """Writes each step's metrics to ``metrics.jsonl`` and W&B, and a summary to the log."""
+
+    def __init__(self, run_dir: Path, dataset: str, config: HubTrainingConfig) -> None:
+        self._file = (run_dir / "metrics.jsonl").open("a", encoding="utf-8")
+        self._wandb = None
+        if config.wandb_project:
+            import wandb
+
+            self._wandb = wandb.init(
+                project=config.wandb_project,
+                name=config.wandb_name,
+                config=dict(dataset=dataset, **config.model_dump()),
+            )
+
+    def log(self, step: int, metrics: dict[str, float]) -> None:
+        self._file.write(json.dumps(dict(step=step, **metrics)) + "\n")
+        self._file.flush()
+        summary = " ".join(f"{k}={v:.4g}" for k, v in sorted(metrics.items()) if not k.startswith("cortex/"))
+        logger.info("step %d: %s", step, summary)
+        if self._wandb is not None:
+            self._wandb.log(metrics, step=step)
+
+
+def run_groups(
+    runner: HubRunner,
+    tasks: list[Task],
+    n: int,
+    name: str,
+    traj_dir: Path,
+    retry_delays_s: tuple[float, ...] = _STEP_RETRY_DELAYS_S,
+) -> list[GradedGroup]:
+    """Run ``n`` rollouts of each task and save them, running all of them again if Hub graded none."""
+    for delay in (*retry_delays_s, None):
+        try:
+            groups = runner.submit([HubGroup(task, n, ref) for task, ref in tasks], name).result()
+            break
+        except HubError as exc:
+            if delay is None:
+                raise
+            logger.warning("%s\nRunning %s again in %.0f seconds.", exc, name, delay)
+            time.sleep(delay)
+    for index, ((task, _), group) in enumerate(zip(tasks, groups)):
+        for repetition, (rollout, grade) in enumerate(group):
+            stem = f"{task.rsplit('/', 1)[-1]}_{index}_{repetition}"
+            save_rollout(traj_dir, stem, task, rollout, grade)
+    return groups
+
+
+def train(
+    config: HubTrainingConfig,
+    client: ArcticRLClient,
+    runner: HubRunner,
+    pad_token_id: int,
+    plan: Plan,
+    run_dir: Path,
+) -> dict[str, float]:
+    """Evaluate, then train ``max_steps`` steps; return the last step's metrics."""
+    metrics_log = MetricsLog(run_dir, plan.dataset, config)
+    traj_root = run_dir / "trajectories"
+
+    def evaluate(step: int) -> dict[str, float]:
+        if not plan.eval_tasks or not config.eval_every:
+            return {}
+        if step % config.eval_every and step != config.max_steps:
+            return {}
+        start = time.time()
+        traj_dir = traj_root / f"step_{step}" / "eval"
+        try:
+            groups = run_groups(runner, plan.eval_tasks, config.eval_group_size, f"arctic-eval-step{step}", traj_dir)
+        except HubError:
+            logger.exception("Step %d: skipping eval, which Hub could not grade", step)
+            return {}
+        return {**rollout_metrics("eval", groups), "time/eval": time.time() - start}
+
+    metrics = evaluate(0)
+    if metrics:
+        metrics_log.log(0, metrics)
+    task_batches = batches(plan.train_tasks, config.groups_per_batch, config.seed)
+    for step in range(1, config.max_steps + 1):
+        start = time.time()
+        traj_dir = traj_root / f"step_{step}" / "train"
+        groups = run_groups(runner, next(task_batches), config.group_size, f"arctic-step{step}", traj_dir)
+        metrics = {**rollout_metrics("train", groups), "time/rollouts": time.time() - start}
+
+        sequences = sequences_for(groups)
+        metrics["train/sequences"] = len(sequences)
+        if any(sequence.advantage for sequence in sequences):
+            train_start = time.time()
+            kwargs, context = collate(sequences, pad_token_id, max_seq_len=config.max_seq_len, with_rl_context=True)
+            fwd_bwd, optim = train_step(
+                client,
+                kwargs,
+                context=context,
+                learning_rate=config.learning_rate,
+                processing=grpo_processing(len(sequences)),
+            )
+            client.sync_weights()
+            metrics.update(cortex_metrics(fwd_bwd, optim))
+            metrics["train/loss"] = float(fwd_bwd["avg_loss"])
+            metrics["time/train"] = time.time() - train_start
+        else:
+            logger.warning("Step %d: every group's rewards were equal, so there is nothing to train on", step)
+
+        if (config.save_every and step % config.save_every == 0) or step == config.max_steps:
+            line = Checkpoint(job=client.transport.job_id, checkpoint=checkpoint_id(client.save_checkpoint()))
+            with (run_dir / "checkpoints.jsonl").open("a", encoding="utf-8") as file:
+                file.write(line.model_dump_json() + "\n")
+            logger.info("Step %d: saved checkpoint %s", step, line.checkpoint)
+        metrics.update(evaluate(step))
+        metrics["time/step"] = time.time() - start
+        metrics_log.log(step, metrics)
+    return metrics
+
+
+@dataclass
+class Plan:
+    """What a run will do, worked out before any GPUs are requested."""
+
+    dataset: str
+    settings: HubSettings
+    train_tasks: list[Task]
+    eval_tasks: list[Task]
+    hub: str
+    cortex: str
+
+    def summary(self, config: HubTrainingConfig) -> dict[str, Any]:
+        return dict(
+            dataset=self.dataset,
+            train_tasks=len(self.train_tasks),
+            eval_tasks=len(self.eval_tasks),
+            hub=self.hub,
+            cortex=self.cortex,
+            config=config.model_dump(mode="json"),
+        )
+
+
+def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan:
+    """Check the dataset, the Hub agent and secrets, and the Cortex connection. Raises ValueError if any fails."""
+    settings = HubSettings(
+        model_name=config.model_name,
+        organization=config.harbor_organization,
+        agent=config.harbor_agent,
+        max_turns=config.max_turns,
+        agent_timeout_multiplier=config.agent_timeout_multiplier,
+        max_concurrent_rollouts=config.max_concurrent_rollouts,
+    )
+    try:
+        tasks = asyncio.run(dataset_tasks(dataset))
+        if config.eval_dataset:
+            train_tasks, eval_tasks = tasks, asyncio.run(dataset_tasks(config.eval_dataset))
+        else:
+            train_tasks, eval_tasks = split_tasks(tasks, config.num_eval_tasks)
+        train_tasks, eval_tasks = without(train_tasks, config.exclude_tasks), without(eval_tasks, config.exclude_tasks)
+        hub = asyncio.run(preflight(settings, train_tasks + eval_tasks, config.group_size))
+    except HubError as exc:
+        raise ValueError(str(exc)) from None
+    return Plan(dataset, settings, train_tasks, eval_tasks, hub, check_cortex(backend, config))
+
+
+def run(
+    dataset: str,
+    config: HubTrainingConfig,
+    backend: CortexConfig,
+    run_dir: Path | None = None,
+    *,
+    check: bool = False,
+) -> dict[str, Any]:
+    """Train on ``dataset``, or with ``check`` only plan the run; return a summary.
+
+    Everything that can be checked without GPUs is checked first, and a mistake
+    raises ValueError. The run writes its settings, log, metrics, checkpoints,
+    Cortex job, and every rollout to ``run_dir`` (default
+    ``~/harbor-hub-runs/<dataset>-<time>``). Ctrl-C or SIGTERM stops it and
+    cancels its Hub and Cortex jobs.
+    """
+    if backend.job_comment is None:
+        # The comment is how people sharing a Cortex schema tell whose job is whose.
+        backend = backend.model_copy(update={"job_comment": f"harbor hub {dataset} {config.model_name}"})
+    if backend.idle_timeout_seconds is None:
+        backend = backend.model_copy(update={"idle_timeout_seconds": config.idle_timeout_minutes * 60})
+    the_plan = plan(dataset, config, backend)
+    if check:
+        return the_plan.summary(config)
+
+    run_dir = (run_dir or default_run_dir(dataset)).expanduser()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_file = logging.FileHandler(run_dir / "run.log", encoding="utf-8")
+    log_file.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger("arctic_platform").addHandler(log_file)
+    restore_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        # A plain `kill` unwinds like Ctrl-C, so the run still cancels its Hub jobs and its Cortex job.
+        restore_sigterm = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        (run_dir / "config.json").write_text(
+            json.dumps(dict(dataset=dataset, **config.model_dump(mode="json")), indent=2), encoding="utf-8"
+        )
+        (run_dir / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        logger.info(the_plan.hub)
+        logger.info(the_plan.cortex)
+        logger.info(
+            "Training on %d tasks, evaluating on %d; writing to %s",
+            len(the_plan.train_tasks),
+            len(the_plan.eval_tasks),
+            run_dir,
+        )
+        last = _train_on_cortex(config, backend, the_plan, run_dir)
+        return dict(the_plan.summary(config), run_dir=str(run_dir), last_step=last)
+    finally:
+        if restore_sigterm is not None:
+            signal.signal(signal.SIGTERM, restore_sigterm)
+        logging.getLogger("arctic_platform").removeHandler(log_file)
+        log_file.close()
+
+
+def _train_on_cortex(config: HubTrainingConfig, backend: CortexConfig, plan: Plan, run_dir: Path) -> dict[str, float]:
+    # Imported late: it takes seconds, and a mistake in the settings should be reported at once.
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+    with running_client(build_client_config(config, backend), ArcticRLClient) as client:
+        (run_dir / "cortex_job").write_text(client.transport.job_id, encoding="utf-8")
+        if config.start_from is not None:
+            start = resolve_start(config.start_from)
+            client.load_checkpoint(checkpoint_id=start.checkpoint, source_job_id=start.job)
+            client.sync_weights()
+            logger.info("Started from checkpoint %s of job %s", start.checkpoint, start.job)
+        # The proxy samples on its own event loop, through a second client on the same job.
+        sampler = AsyncArcticRLClient(client.reconnect_config())
+
+        async def generate(prompt_ids: list[int], sampling_params: dict[str, Any], routing_key: str | None) -> dict:
+            (result,) = await sampler.generate([list(prompt_ids)], sampling_params, routing_key)
+            return result
+
+        proxy = ChatCompletionsProxy(
+            generate_fn=generate,
+            tokenizer=tokenizer,
+            model_name=config.model_name,
+            max_model_len=config.max_seq_len,
+            default_max_tokens=config.max_tokens,
+            template_kwargs=dict(enable_thinking=config.enable_thinking),
+        )
+        proxy.start()
+        runner = HubRunner(proxy, plan.settings)
+        try:
+            runner.start()
+            pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+            return train(config, client, runner, pad_token_id, plan, run_dir)
+        finally:
+            runner.close()
+            proxy.stop()
+            asyncio.run(sampler.shutdown())
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m arctic_platform.integrations.harbor.training",
+        description=(
+            "RL on a Harbor Hub dataset with Cortex Training. The connection comes from the ARCTIC_CORTEX_* "
+            "variables; `ct train` takes the same arguments and uses your `ct login` profile instead."
+        ),
+    )
+    parser.add_argument("--harbor-hub-dataset", required=True, metavar="ORG/NAME[@VERSION]")
+    parser.add_argument("--config", required=True, help="JSON file of settings; {} keeps every default.")
+    parser.add_argument("--check", action="store_true", help="Check everything without requesting GPUs, then exit.")
+    parser.add_argument(
+        "--run-dir", type=Path, help="Where the run writes (default ~/harbor-hub-runs/<dataset>-<time>)."
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("arctic_platform").setLevel(logging.INFO)
+    try:
+        config = load_config(args.config)
+        try:
+            backend = CortexConfig()
+        except ValidationError:
+            raise ValueError(
+                "no Cortex connection: export ARCTIC_CORTEX_HOST, _DATABASE, _SCHEMA, and _PAT, or use `ct train`"
+            ) from None
+        summary = run(args.harbor_hub_dataset, config, backend, args.run_dir, check=args.check)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

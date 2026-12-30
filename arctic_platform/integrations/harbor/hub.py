@@ -17,7 +17,7 @@
 Hub starts each task's sandbox, runs a registered Harbor agent in it, and
 grades it. The agent's model calls come back over Hub's inference relay:
 
-1. :class:`HarborHubGenerator` registers a relay session and holds one
+1. :class:`HubRunner` registers a relay session and holds one
    WebSocket to it (:class:`RelayConnector`). Nothing here has to be reachable
    from the internet, and the sandbox never holds a Cortex credential.
 2. Each prompt's ``n`` rollouts run as one Hub job.
@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import contextlib
 import json
 import logging
@@ -128,7 +129,7 @@ def hub_api_key() -> str:
     key = os.environ.get("HARBOR_API_KEY", "").strip()
     if not key:
         raise HubError(
-            "HARBOR_ENV=hub needs HARBOR_API_KEY, a Harbor Hub API key (sk-harbor-...). "
+            "Harbor Hub needs HARBOR_API_KEY, a Harbor Hub API key (sk-harbor-...). "
             "Create one at https://hub.harborframework.com."
         )
     return key
@@ -136,6 +137,13 @@ def hub_api_key() -> str:
 
 def job_url(job_id: str) -> str:
     return f"{HUB_JOBS_URL}/{job_id}"
+
+
+def trial_reward(rewards: dict[str, float]) -> float | None:
+    """The reward Harbor scores a trial on: ``reward``, or the only value its verifier reported, whatever its name."""
+    if "reward" in rewards:
+        return rewards["reward"]
+    return next(iter(rewards.values())) if len(rewards) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -266,7 +274,12 @@ class HarborHub:
         if name is None:
             self.organization_id = None
             return
-        org = await self.request("GET", f"organizations/by-name/{quote(name, safe='')}")
+        try:
+            org = await self.request("GET", f"organizations/by-name/{quote(name, safe='')}")
+        except HubError as exc:
+            if exc.status != 404:
+                raise
+            raise HubError(f"Harbor Hub has no organization {name!r}.", exc.status) from exc
         if org.get("viewer_role") is None:
             raise HubError(f"Your Harbor Hub account is not a member of the organization {name!r}.")
         self.organization_id = str(org["id"])
@@ -302,10 +315,37 @@ class HarborHub:
                 return rows
             params = dict(job_ids=job_id, cursor=str(page["next_cursor"]))
 
+    async def dataset_tasks(self, dataset: str) -> list[tuple[str, str]]:
+        """``(org/name, content hash)`` of each task of dataset ``org/name[@version]``, in the dataset's order."""
+        name, _, version = dataset.partition("@")
+        org, _, package = name.partition("/")
+        if not org or not package or "/" in package:
+            raise HubError(
+                f"A Harbor Hub dataset is org/name[@version], like terminal-bench/terminal-bench-2; got {dataset!r}"
+            )
+        org, package, version = (quote(part, safe="") for part in (org, package, version or "latest"))
+        try:
+            manifest = await self.request("GET", f"packages/{org}/{package}/versions/{version}/manifest")
+        except HubError as exc:
+            raise HubError(f"Harbor Hub has no dataset {dataset!r} visible to this key: {exc}", exc.status) from exc
+        tasks = [
+            (f"{item['organization_name']}/{item['task_name']}", f"sha256:{item['content_hash']}")
+            for item in manifest.get("tasks") or []
+        ]
+        if not tasks:
+            raise HubError(f"Harbor Hub dataset {dataset!r} has no tasks.")
+        return tasks
+
     async def secret_requirements(self, config: dict[str, Any]) -> list[dict[str, Any]]:
         """The environment variables the tasks of ``config`` need, and whether Hub can supply each."""
         preflight = await self.request("POST", "secrets/preflight", body=self._owned(dict(config=config)))
         return list(preflight.get("task_requirements") or [])
+
+
+async def dataset_tasks(dataset: str, hub_url: str = HUB_URL) -> list[tuple[str, str]]:
+    """``(org/name, content hash)`` of each task of Hub dataset ``org/name[@version]``."""
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+        return await HarborHub(session, hub_url).dataset_tasks(dataset)
 
 
 async def preflight(settings: HubSettings, tasks: list[tuple[str, str | None]], n: int) -> str:
@@ -585,6 +625,15 @@ class HubRollout:
     messages: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class HubGroup:
+    """``n`` rollouts of registry task ``task`` (``org/name``), pinned to content hash ``ref`` when given."""
+
+    task: str
+    n: int
+    ref: str | None = None
+
+
 @dataclass
 class _Group:
     indices: list[int]
@@ -617,34 +666,27 @@ class _Slots:
                 self._changed.notify_all()
 
 
-class HarborHubGenerator:
-    """SkyRL ``GeneratorInterface`` that runs each prompt group as one Harbor Hub job.
+class HubRunner:
+    """Runs groups of Hub rollouts through one relay session and grades each group.
 
-    Rollouts that end before their first model call are rerun after
-    ``RERUN_DELAYS``. A rollout Hub did not grade is masked out of the loss; so
-    is every rollout of a group with fewer than ``MIN_GROUP_FRACTION`` graded.
-    Rows name their task in ``harbor_hub_task`` (``org/name``) and may pin its
-    content hash in ``harbor_hub_ref``.
+    Each group is one Hub job. Rollouts that end before their first model call
+    are rerun after ``RERUN_DELAYS``. A rollout Hub did not grade is masked out
+    of the loss; so is every rollout of a group with fewer than
+    ``MIN_GROUP_FRACTION`` graded.
     """
 
     def __init__(
         self,
-        tokenizer: Any,
         proxy: Any,
-        traj_dir: str,
         settings: HubSettings,
         *,
-        step_wise: bool = False,
         poll_interval_s: float = 5.0,
         rerun_delays: tuple[float, ...] = RERUN_DELAYS,
         min_group_fraction: float = MIN_GROUP_FRACTION,
         connect_timeout_s: float = 60.0,
     ) -> None:
-        self._tokenizer = tokenizer
         self._proxy = proxy
-        self._traj_dir = traj_dir
         self._settings = settings
-        self._step_wise = step_wise
         self._poll_interval_s = poll_interval_s
         self._rerun_delays = tuple(rerun_delays)
         self._min_group_fraction = min_group_fraction
@@ -707,15 +749,17 @@ class HarborHubGenerator:
         self._proxy.drop(rollout_id)
         links = dict(hub_job_id=job_id, hub_rollout_id=rollout_id, hub_url=job_url(job_id))
         rewards = {k: float(v) for k, v in (row.get("rewards") or {}).items() if isinstance(v, (int, float))}
-        if row.get("state") == "finished" and "reward" in rewards:
-            return HubRollout(episodes, rewards["reward"], rewards, links=links, messages=messages)
-        error = (
-            f"Hub rollout {rollout_id} ended without a reward ({row.get('error_type') or row.get('state')}). See"
-            f" {links['hub_url']}"
-        )
+        reward = trial_reward(rewards)
+        if row.get("state") == "finished" and reward is not None:
+            return HubRollout(episodes, reward, rewards, links=links, messages=messages)
+        if len(rewards) > 1 and "reward" not in rewards:
+            cause = f"its verifier reported {', '.join(sorted(rewards))} and none is named reward"
+        else:
+            cause = str(row.get("error_type") or row.get("state"))
+        error = f"Hub rollout {rollout_id} ended without a reward ({cause}). See {links['hub_url']}"
         return HubRollout(episodes, None, error=error, links=links, messages=messages)
 
-    async def _run_job(self, group: _Group, n: int, name: str) -> list[HubRollout]:
+    async def _run_job(self, group: HubGroup, n: int, name: str) -> list[HubRollout]:
         if self._connector is None or self._connector.done():
             if self._connector is not None:
                 logger.warning(
@@ -743,8 +787,8 @@ class HarborHubGenerator:
             self._active_jobs.discard(job_id)
         return [self._take(row, job_id) for row in await self._hub.rollouts(job_id)]
 
-    async def _run_group(self, group: _Group, name: str) -> list[HubRollout]:
-        n = len(group.indices)
+    async def _run_group(self, group: HubGroup, name: str) -> list[HubRollout]:
+        n = group.n
         rollouts: list[HubRollout] = []
         delays = iter(self._rerun_delays)
         last_error = "no rollout ran"
@@ -771,70 +815,30 @@ class HarborHubGenerator:
         rollouts.extend(HubRollout([], None, error=last_error) for _ in range(n - len(rollouts)))
         return rollouts
 
-    async def _run_groups(self, groups: list[_Group], name: str) -> list[list[HubRollout] | BaseException]:
-        return await asyncio.gather(
-            *(self._run_group(g, f"{name}-{g.instance_id}"[:120]) for g in groups), return_exceptions=True
+    def submit(self, groups: list[HubGroup], name: str) -> concurrent.futures.Future:
+        """Run ``groups`` as Hub jobs named after ``name``.
+
+        The future holds ``(rollout, grade)`` for each rollout of each group, in
+        order. It raises ``HubError`` if Hub graded no rollout at all.
+        """
+        return self._loop.submit(self._run_groups(groups, name))
+
+    async def _run_groups(self, groups: list[HubGroup], name: str) -> list[list[tuple[HubRollout, Grade]]]:
+        results = await asyncio.gather(
+            *(self._run_group(g, f"{name}-{g.task.rsplit('/', 1)[-1]}"[:120]) for g in groups),
+            return_exceptions=True,
         )
-
-    async def generate(self, input_batch: dict) -> dict:
-        from skyrl.train.generators.utils import get_rollout_metrics
-
-        metadata = input_batch["batch_metadata"]
-        phase = getattr(metadata.training_phase, "value", str(metadata.training_phase))
-        trajectory_ids = input_batch["trajectory_ids"]
-        groups = _groups(input_batch["env_extras"], trajectory_ids)
-        results = await asyncio.wrap_future(
-            self._loop.submit(self._run_groups(groups, f"arctic-{phase}-step{metadata.global_step}"))
-        )
-
-        per_trajectory: list[Any] = [None] * len(trajectory_ids)
-        graded = 0
+        graded: list[list[tuple[HubRollout, Grade]]] = []
         for group, result in zip(groups, results):
             if isinstance(result, BaseException):
                 error = str(result) if isinstance(result, HubError) else "".join(traceback.format_exception(result))
-                result = [HubRollout([], None, error=error) for _ in group.indices]
-            grades = self._grade_group(result)
-            graded += sum(r.reward is not None for r in result)
-            for index, rollout, grade in zip(group.indices, result, grades):
-                per_trajectory[index] = (rollout, grade)
-        if graded == 0:
-            first = next(r.error for r, _ in per_trajectory if r.error)
-            raise RuntimeError(f"No {phase} rollout at step {metadata.global_step} was graded by Harbor Hub:\n{first}")
-
-        rows, row_ids, is_last_step = [], [], []
-        for trajectory, env_extra, (rollout, grade) in zip(trajectory_ids, input_batch["env_extras"], per_trajectory):
-            rollout_rows = rows_for_rollout(rollout.episodes, grade, self._tokenizer, self._step_wise)
-            for index, row in enumerate(rollout_rows):
-                row["reward"] = grade.reward
-                rows.append(row)
-                row_ids.append(trajectory)
-                is_last_step.append(index == len(rollout_rows) - 1)
-            self._write_trajectory(metadata.global_step, phase, env_extra, trajectory, rollout, grade)
-        if not self._step_wise and len(rows) != len(trajectory_ids):
-            raise RuntimeError(
-                "a rollout produced more than one context, and generator.step_wise_trajectories is false"
-            )
-
-        rewards = [r.reward for r, _ in per_trajectory if r.reward is not None]
-        metrics = get_rollout_metrics(
-            [row["response_ids"] for row in rows],
-            [row["reward"] for row in rows],
-            loss_masks=[row["loss_mask"] for row in rows],
-        )
-        metrics.update(_detail_means([r.reward_detail for r, _ in per_trajectory if r.reward is not None]))
-        metrics["harbor_hub/pass_rate"] = sum(rewards) / len(rewards)
-        metrics["harbor_hub/graded_fraction"] = graded / len(trajectory_ids)
-        return dict(
-            trajectory_ids=row_ids if self._step_wise else trajectory_ids,
-            prompt_token_ids=[row["prompt_token_ids"] for row in rows],
-            response_ids=[row["response_ids"] for row in rows],
-            rewards=[row["reward"] for row in rows],
-            loss_masks=[row["loss_mask"] for row in rows],
-            stop_reasons=[row["stop_reason"] for row in rows],
-            rollout_metrics=metrics,
-            rollout_logprobs=None,
-            is_last_step=is_last_step if self._step_wise else None,
-        )
+                result = [HubRollout([], None, error=error) for _ in range(group.n)]
+            graded.append(list(zip(result, self._grade_group(result))))
+        rollouts = [rollout for group in graded for rollout, _ in group]
+        if all(rollout.reward is None for rollout in rollouts):
+            first = next(rollout.error for rollout in rollouts if rollout.error)
+            raise HubError(f"Harbor Hub graded no rollout of {name}:\n{first}")
+        return graded
 
     def _grade_group(self, rollouts: list[HubRollout]) -> list[Grade]:
         graded = [r.reward for r in rollouts if r.reward is not None]
@@ -848,23 +852,6 @@ class HarborHubGenerator:
             else:
                 grades.append(Grade(baseline, dict(reward=baseline), exhausted=True))
         return grades
-
-    def _write_trajectory(
-        self, step: int, phase: str, env_extra: dict, trajectory: Any, rollout: HubRollout, grade: Grade
-    ) -> None:
-        if not self._traj_dir:
-            return
-        directory = Path(self._traj_dir) / f"step_{step}" / phase
-        directory.mkdir(parents=True, exist_ok=True)
-        # A task listed more than once can land twice in one step; SkyRL's row id keeps their files apart.
-        stem = f"{env_extra.get('instance_id', 'unknown')}_{trajectory.instance_id}_{trajectory.repetition_id}"
-        if rollout.error:
-            (directory / f"{stem}.error").write_text(rollout.error, encoding="utf-8")
-            return
-        payload = trajectory_payload(
-            str(env_extra.get("instance_id")), grade, dict(rollout.links, messages=rollout.messages)
-        )
-        (directory / f"{stem}.json").write_text(json.dumps(payload, default=str), encoding="utf-8")
 
     def close(self, timeout_s: float = CLOSE_TIMEOUT_S) -> None:
         """Cancel this run's unfinished Hub jobs, leave the relay, and stop the loop."""
@@ -888,6 +875,94 @@ class HarborHubGenerator:
             await asyncio.gather(self._connector, return_exceptions=True)
         if self._http is not None:
             await self._http.close()
+
+
+def save_rollout(directory: Path, stem: str, instance_id: str, rollout: HubRollout, grade: Grade) -> None:
+    """Write ``stem.json`` with the rollout's messages, reward, and Hub links, or ``stem.error`` if it failed."""
+    directory.mkdir(parents=True, exist_ok=True)
+    if rollout.error:
+        (directory / f"{stem}.error").write_text(rollout.error, encoding="utf-8")
+        return
+    if rollout.reward is not None:
+        # What Hub scored, rather than the group mean a masked rollout carries.
+        grade = Grade(rollout.reward, dict(rollout.reward_detail), grade.exhausted)
+    payload = trajectory_payload(instance_id, grade, dict(rollout.links, messages=rollout.messages))
+    (directory / f"{stem}.json").write_text(json.dumps(payload, default=str), encoding="utf-8")
+
+
+class HarborHubGenerator(HubRunner):
+    """SkyRL ``GeneratorInterface`` that runs each prompt group as one Harbor Hub job.
+
+    Rows name their task in ``harbor_hub_task`` (``org/name``) and may pin its
+    content hash in ``harbor_hub_ref``. Keyword arguments other than
+    ``step_wise`` go to :class:`HubRunner`.
+    """
+
+    def __init__(
+        self, tokenizer: Any, proxy: Any, traj_dir: str, settings: HubSettings, *, step_wise: bool = False, **kwargs
+    ) -> None:
+        super().__init__(proxy, settings, **kwargs)
+        self._tokenizer = tokenizer
+        self._traj_dir = traj_dir
+        self._step_wise = step_wise
+
+    async def generate(self, input_batch: dict) -> dict:
+        from skyrl.train.generators.utils import get_rollout_metrics
+
+        metadata = input_batch["batch_metadata"]
+        phase = getattr(metadata.training_phase, "value", str(metadata.training_phase))
+        trajectory_ids = input_batch["trajectory_ids"]
+        groups = _groups(input_batch["env_extras"], trajectory_ids)
+        results = await asyncio.wrap_future(
+            self.submit(
+                [HubGroup(g.task, len(g.indices), g.ref) for g in groups], f"arctic-{phase}-step{metadata.global_step}"
+            )
+        )
+        per_trajectory: list[Any] = [None] * len(trajectory_ids)
+        for group, result in zip(groups, results):
+            for index, graded in zip(group.indices, result):
+                per_trajectory[index] = graded
+
+        rows, row_ids, is_last_step = [], [], []
+        for trajectory, env_extra, (rollout, grade) in zip(trajectory_ids, input_batch["env_extras"], per_trajectory):
+            rollout_rows = rows_for_rollout(rollout.episodes, grade, self._tokenizer, self._step_wise)
+            for index, row in enumerate(rollout_rows):
+                row["reward"] = grade.reward
+                rows.append(row)
+                row_ids.append(trajectory)
+                is_last_step.append(index == len(rollout_rows) - 1)
+            if self._traj_dir:
+                # A task listed more than once can land twice in one step; SkyRL's row id keeps their files apart.
+                instance_id = str(env_extra.get("instance_id", "unknown"))
+                stem = f"{instance_id}_{trajectory.instance_id}_{trajectory.repetition_id}"
+                save_rollout(
+                    Path(self._traj_dir) / f"step_{metadata.global_step}" / phase, stem, instance_id, rollout, grade
+                )
+        if not self._step_wise and len(rows) != len(trajectory_ids):
+            raise RuntimeError(
+                "a rollout produced more than one context, and generator.step_wise_trajectories is false"
+            )
+
+        rewards = [r.reward for r, _ in per_trajectory if r.reward is not None]
+        metrics = get_rollout_metrics(
+            [row["response_ids"] for row in rows],
+            [row["reward"] for row in rows],
+            loss_masks=[row["loss_mask"] for row in rows],
+        )
+        metrics.update(_detail_means([r.reward_detail for r, _ in per_trajectory if r.reward is not None]))
+        metrics["harbor_hub/pass_rate"] = sum(rewards) / len(rewards)
+        metrics["harbor_hub/graded_fraction"] = len(rewards) / len(trajectory_ids)
+        return dict(
+            trajectory_ids=row_ids if self._step_wise else trajectory_ids,
+            prompt_token_ids=[row["prompt_token_ids"] for row in rows],
+            response_ids=[row["response_ids"] for row in rows],
+            rewards=[row["reward"] for row in rows],
+            loss_masks=[row["loss_mask"] for row in rows],
+            stop_reasons=[row["stop_reason"] for row in rows],
+            rollout_metrics=metrics,
+            rollout_logprobs=None,
+            is_last_step=is_last_step if self._step_wise else None,
+        )
 
 
 def _groups(env_extras: list[dict], trajectory_ids: list[Any]) -> list[_Group]:

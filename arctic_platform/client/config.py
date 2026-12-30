@@ -408,7 +408,7 @@ class ArcticClientConfig(BaseModel):
         if worker.get("attn_implementation"):
             training["attn_implementation"] = worker["attn_implementation"]
         # Neutrino-only engine knobs ride along in ds_worker_config; on-prem ignores them.
-        for key in ("ep_size", "mb_spec", "router_replay", "universal_checkpoint_resize"):
+        for key in ("ep_size", "mb_spec", "router_replay", "universal_checkpoint_resize", "load_optimizer_states"):
             if key in worker:
                 training[key] = deepcopy(worker[key])
         if ds:

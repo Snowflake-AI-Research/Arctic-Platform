@@ -14,51 +14,49 @@
 # limitations under the License.
 """Shared pieces of the SFT and RL recipes: connection, rendering, collation, ops.
 
+The loop pieces live in `arctic_platform.client.training_loop` and are re-exported here.
+
 TODO(resync-recipes): ported from `cortex-client/recipes/`, which the
 `jaelee/doc-refresh` branch restructures into `cortex_training/recipes/` (new
 layout, YAML recipe configs, PEFT + checkpoint/inference helpers). Re-sync these
 two recipes against that layout once it merges.
-
-TODO(onprem-recipes): these recipes drive the remote Cortex backend only. The
-client API is backend-agnostic, but `fwd_bwd`'s *batch* is not: Cortex takes the
-RPC-style ``{"args", "kwargs", "context"}`` body built here, while on-prem takes
-a pre-tokenized verl-GRPO ``{"batch", "meta", "processing"}``. Adding an on-prem
-path means a second packager here plus an `OnPremConfig` branch in
-`client_config`; it is a follow-up, not a hidden branch in these files.
 """
 
 from __future__ import annotations
 
-import contextlib
 import json
-import logging
-from collections.abc import Iterator
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import torch
-
-from arctic_platform.client import ArcticClient
-from arctic_platform.client import ArcticClientConfig
 from arctic_platform.client import CortexConfig
-from arctic_platform.client import SamplingConfig
-from arctic_platform.client import TrainingConfig
+from arctic_platform.client.training_loop import IGNORE_INDEX
+from arctic_platform.client.training_loop import LORA_TARGET_MODULES
+from arctic_platform.client.training_loop import TrainSequence
+from arctic_platform.client.training_loop import client_config
+from arctic_platform.client.training_loop import collate
+from arctic_platform.client.training_loop import lora_config
+from arctic_platform.client.training_loop import reconnect_ids
+from arctic_platform.client.training_loop import running_client
+from arctic_platform.client.training_loop import sequence_from_rollout
+from arctic_platform.client.training_loop import train_step
 
-logger = logging.getLogger(__name__)
-
-IGNORE_INDEX = -100
-
-LORA_TARGET_MODULES = (
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "o_proj",
-    "gate_proj",
-    "up_proj",
-    "down_proj",
-)
+__all__ = [
+    "IGNORE_INDEX",
+    "LORA_TARGET_MODULES",
+    "TrainSequence",
+    "build_renderer",
+    "client_config",
+    "collate",
+    "load_backend",
+    "lora_config",
+    "reconnect_ids",
+    "running_client",
+    "sequence_from_conversation",
+    "sequence_from_rollout",
+    "stop_params_for",
+    "train_step",
+]
 
 # Connection keys `CortexConfig` understands; anything else in the JSON (verify_ssl,
 # poll_interval, ...) belonged to the old client and is ignored.
@@ -72,46 +70,6 @@ def load_backend(config_path: str) -> CortexConfig:
         raise ValueError(f"connection config {config_path} must be a JSON object")
     connection = parsed.get("connection", parsed)
     return CortexConfig(**{key: connection[key] for key in _BACKEND_KEYS if key in connection})
-
-
-def lora_config(rank: int) -> dict[str, Any] | None:
-    """A LoRA adapter config with ``alpha == r``; None for dense fine-tuning."""
-    if rank <= 0:
-        return None
-    return {
-        "peft_type": "Lora",
-        "r": rank,
-        "lora_alpha": rank,
-        "lora_dropout": 0.0,
-        "bias": "none",
-        "target_modules": list(LORA_TARGET_MODULES),
-    }
-
-
-def reconnect_ids(job_id: str | None, *roles: str) -> dict[str, str]:
-    """``ArcticClientConfig`` job-id kwargs addressing an existing job's sub-jobs."""
-    if job_id is None:
-        return {}
-    return {f"{role}_job_id": f"{job_id}:{role}:0" for role in roles}
-
-
-@contextlib.contextmanager
-def running_client(config: ArcticClientConfig, client_cls: type[ArcticClient]) -> Iterator[ArcticClient]:
-    """Yield a connected client, releasing the GPUs of jobs *this* run created.
-
-    Constructing the client creates the jobs and waits for them to run. A config
-    carrying job ids attached to someone else's job, so it is left running.
-    """
-    attached = config.training_job_id is not None
-    client = client_cls(config)
-    logger.info("training job %s is running", client.jobs.training)
-    try:
-        yield client
-    finally:
-        if attached:
-            logger.info("leaving pre-existing job %s running", client.jobs.training)
-        else:
-            client.shutdown()
 
 
 def build_renderer(model_name: str):
@@ -147,19 +105,6 @@ def stop_params_for(stop_sequences: Sequence[Any]) -> dict:
     return params
 
 
-@dataclass
-class TrainSequence:
-    input_ids: list[int]
-    labels: list[int]
-    advantage: float = 0.0
-
-    def __post_init__(self) -> None:
-        if len(self.input_ids) != len(self.labels):
-            raise ValueError(
-                f"input_ids ({len(self.input_ids)}) and labels ({len(self.labels)}) must have the same length"
-            )
-
-
 def sequence_from_conversation(
     messages: Sequence[Any],
     renderer: Any,
@@ -193,140 +138,3 @@ def sequence_from_conversation(
         if token_weights[position + 1] > 0.0:
             labels[position] = token_ids[position + 1]
     return TrainSequence(input_ids=token_ids, labels=labels)
-
-
-def sequence_from_rollout(
-    prompt_tokens: Sequence[int],
-    sampled_tokens: Sequence[int],
-    advantage: float = 0.0,
-) -> TrainSequence:
-    if len(prompt_tokens) == 0:
-        raise ValueError("prompt_tokens must be non-empty")
-    if len(sampled_tokens) == 0:
-        raise ValueError("sampled_tokens must be non-empty")
-
-    tokens = [int(token) for token in prompt_tokens] + [int(token) for token in sampled_tokens]
-    n_prompt = len(prompt_tokens)
-    labels = [IGNORE_INDEX] * len(tokens)
-    for offset in range(len(sampled_tokens)):
-        position = n_prompt - 1 + offset
-        labels[position] = tokens[position + 1]
-    return TrainSequence(input_ids=tokens, labels=labels, advantage=advantage)
-
-
-def collate(
-    sequences: Sequence[TrainSequence],
-    pad_token_id: int,
-    max_seq_len: int,
-    pad_to_max_seq_len: bool = False,
-    with_rl_context: bool = False,
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    if len(sequences) == 0:
-        raise ValueError("collate needs at least one sequence")
-
-    longest = max(len(sequence.input_ids) for sequence in sequences)
-    if longest > max_seq_len:
-        raise ValueError(
-            f"a sequence is {longest} tokens but max_seq_len is {max_seq_len}; "
-            "truncate while rendering, or line the training and sampling "
-            "max_seq_len up with each other"
-        )
-
-    width = max_seq_len if pad_to_max_seq_len else longest
-
-    input_ids: list[list[int]] = []
-    attention_mask: list[list[int]] = []
-    labels: list[list[int]] = []
-    advantages: list[list[float]] = []
-    loss_mask: list[list[float]] = []
-
-    for sequence in sequences:
-        padding = width - len(sequence.input_ids)
-        input_ids.append(sequence.input_ids + [pad_token_id] * padding)
-        attention_mask.append([1] * len(sequence.input_ids) + [0] * padding)
-        padded_labels = sequence.labels + [IGNORE_INDEX] * padding
-        labels.append(padded_labels)
-        if with_rl_context:
-            mask = [1.0 if label != IGNORE_INDEX else 0.0 for label in padded_labels]
-            loss_mask.append(mask)
-            advantages.append([sequence.advantage * m for m in mask])
-
-    kwargs: dict[str, Any] = dict(
-        input_ids=torch.tensor(input_ids, dtype=torch.long),
-        attention_mask=torch.tensor(attention_mask, dtype=torch.long),
-        position_ids=torch.arange(width, dtype=torch.long).expand(len(sequences), -1).contiguous(),
-        use_cache=False,
-    )
-    context: dict[str, torch.Tensor] = {}
-    if with_rl_context:
-        context = dict(
-            input_ids=kwargs["input_ids"],
-            advantages=torch.tensor(advantages, dtype=torch.float32),
-            loss_mask=torch.tensor(loss_mask, dtype=torch.float32),
-        )
-    else:
-        kwargs["labels"] = torch.tensor(labels, dtype=torch.long)
-
-    return kwargs, context
-
-
-def client_config(
-    backend: CortexConfig,
-    model_name: str,
-    max_seq_len: int,
-    seed: int,
-    dtype: str,
-    training_gpus: int,
-    lora_rank: int,
-    ds_config: dict[str, Any],
-    ds_worker_config: dict[str, Any],
-    sampling_gpus: int = 0,
-    gpu_memory_utilization: float | None = None,
-    job_ready_timeout: float = 3600.0,
-    job_id: str | None = None,
-) -> ArcticClientConfig:
-    """Assemble the one config both recipes hand to `running_client`.
-
-    ``to_cortex()`` lifts the Neutrino-typed fields out of ``ds_config`` /
-    ``ds_worker_config``; the sampling sub-job is created only when
-    ``sampling_gpus > 0``.
-    """
-    roles = ("training", "sampling") if sampling_gpus > 0 else ("training",)
-    vllm = {} if gpu_memory_utilization is None else {"gpu_memory_utilization": gpu_memory_utilization}
-    return ArcticClientConfig(
-        model_name=model_name,
-        seed=seed,
-        dtype=dtype,
-        max_seq_len=max_seq_len,
-        training_gpus=training_gpus,
-        sampling_gpus=sampling_gpus,
-        backend=backend.model_copy(update={"job_ready_timeout": job_ready_timeout}),
-        training=TrainingConfig(
-            peft=lora_config(lora_rank),
-            ds_config=ds_config,
-            ds_worker_config=ds_worker_config,
-        ),
-        sampling=SamplingConfig(vllm=vllm),
-        **reconnect_ids(job_id, *roles),
-    )
-
-
-def train_step(
-    client: ArcticClient,
-    kwargs: dict[str, torch.Tensor],
-    context: dict[str, torch.Tensor] | None = None,
-    learning_rate: float | None = None,
-    processing: dict | None = None,
-) -> tuple[dict, dict]:
-    """One ``fwd_bwd`` + ``step``, in the Cortex RPC batch shape.
-
-    Not `ArcticSFTClient.train_step`: that one injects on-prem's
-    ``processing={"loss_fn": "sft"}`` contract. See the TODO(sft-client) in
-    `sft_loop.py`, which this helper goes away with.
-    """
-    batch: dict[str, Any] = {"args": [], "kwargs": kwargs}
-    if context:
-        batch["context"] = context
-    fwd_bwd_result = client.fwd_bwd(batch, processing=processing)
-    step_result = client.step(learning_rate=learning_rate)
-    return fwd_bwd_result, step_result
