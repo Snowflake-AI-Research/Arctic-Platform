@@ -15,7 +15,9 @@
 
 import os
 from typing import Any
+from typing import Literal
 
+from prime_rl.configs.algorithm import OPDAlgoConfig
 from prime_rl.configs.rl import RLConfig
 from prime_rl.configs.trainer import AdamWConfig
 from prime_rl.configs.trainer import CISPOLossConfig
@@ -24,8 +26,11 @@ from prime_rl.configs.trainer import IPOLossConfig
 from prime_rl.configs.trainer import TrainerConfig
 from prime_rl.utils.config import BaseConfig
 from pydantic import Field
+from pydantic import field_validator
 from pydantic import model_validator
 from renderers import RendererConfig
+
+from .checkpoint import CHECKPOINT_ID
 
 
 class CortexConnectionConfig(BaseConfig):
@@ -62,6 +67,23 @@ class CortexConnectionConfig(BaseConfig):
         return self
 
 
+LossComponent = Literal["rl", "ref_kl"]
+
+
+class CortexRefKLConfig(BaseConfig):
+    """How the ``ref_kl`` loss component (the ``opd`` algorithm) maps onto the teacher term of
+    Cortex's ``grpo`` loss. See ``loss.py`` for the mapping and how it differs from prime-rl's."""
+
+    adv_clip: float = Field(5.0, gt=0, allow_inf_nan=False)
+    """Two-sided clip on the per-token advantage ``log pi_teacher - log pi`` (``teacher_clip`` and
+    ``teacher_clip_negative``). Cortex requires a finite clip; the pinned prime-rl ref_kl loss has none,
+    and 5 is MOPD's ``A_max`` (arXiv:2606.30406)."""
+
+    trust_region: bool = False
+    """Approximate prime-rl's ref_kl trust region and MOPD's drift regularizer with Cortex's CISPO ratio
+    controls: ``prob_diff_mask_max_neg = 0.2`` and ``log_ratio_sq_coef = 1e-3``."""
+
+
 class CortexTrainingConfig(BaseConfig):
     num_gpus: int = Field(8, ge=1)
     """GPUs of the training sub-job."""
@@ -69,10 +91,15 @@ class CortexTrainingConfig(BaseConfig):
     sp_size: int = Field(1, ge=1)
     """Ulysses sequence-parallel degree of the training sub-job (the Cortex counterpart of the trainer's cp)."""
 
-    model_provider: str | None = "prime_rl"
-    """Cortex training model provider. ``prime_rl`` runs the MoE provider (expert parallelism, grouped
-    MoE matmul, DeepEP, chunked LM head). Anything else — ``None`` for the plain default provider, or e.g.
-    ``liger`` — runs a dense model through the default provider, with no MoE/ep/sp block."""
+    model_provider: str | None = "arctic"
+    """Cortex training model provider. ``arctic`` runs the MoE provider (expert parallelism, grouped
+    MoE matmul, DeepEP, chunked LM head); ``prime_rl`` is its deprecated name, which Cortex reads as
+    ``arctic``. Anything else — ``None`` for the plain default provider, or e.g. ``liger`` — runs a dense
+    model through the default provider, with no MoE/ep/sp block."""
+
+    zero_stage: Literal[1, 2] = 1
+    """DeepSpeed ZeRO stage of the training sub-job. Stage 2 also shards the gradients (the Cortex
+    catalog's MoE training shapes use it); Cortex rejects stage 3."""
 
     max_tokens_per_mb: int | None = Field(None, ge=1)
     """Token budget of one packed training micro batch. Defaults to ``seq_len``."""
@@ -82,6 +109,19 @@ class CortexTrainingConfig(BaseConfig):
 
     extra: dict[str, Any] = {}
     """Extra keys merged into the training sub-job's ``training_config``."""
+
+    ref_kl: CortexRefKLConfig = CortexRefKLConfig()
+    """The ref_kl (on-policy distillation) loss mapping. Read only when a train env runs ``opd``."""
+
+    @field_validator("model_provider")
+    @classmethod
+    def validate_model_provider(cls, model_provider: str | None) -> str | None:
+        return "arctic" if model_provider == "prime_rl" else model_provider
+
+    @property
+    def moe(self) -> bool:
+        """Whether the training sub-job runs the MoE (``arctic``) provider."""
+        return self.model_provider == "arctic"
 
     @model_validator(mode="after")
     def validate_sp_size(self):
@@ -101,6 +141,140 @@ class CortexSamplingConfig(BaseConfig):
     """vLLM engine settings of the sampling sub-job (e.g. ``tensor_parallel_size``)."""
 
 
+class CortexTeacherConfig(BaseConfig):
+    """A frozen teacher served from its own Cortex sampling job, behind a local proxy that answers
+    the prefill-scoring requests of prime-rl's ``opd`` algorithm. Point an env's
+    ``algo.teacher`` at it with ``name`` and ``base_url``."""
+
+    name: str
+    """Served model name: the ``algo.teacher.name`` of the envs this teacher scores."""
+
+    port: int
+    """Port the teacher proxy serves on."""
+
+    host: str = "localhost"
+    """Host the teacher proxy serves on."""
+
+    job_id: str | None = None
+    """Attach to this running Cortex sampling job instead of creating one. An attached job is never cancelled."""
+
+    model: str | None = None
+    """Cortex catalog model of the created sampling job (e.g. ``Qwen/Qwen3.8-27B``). It must share the
+    policy's tokenizer: the teacher scores the policy's token ids."""
+
+    external_stage_path: str | None = None
+    """Start the created job from these weights (``source_checkpoint_info.external_stage_path``, a fully
+    qualified ``@DB.SCHEMA.STAGE/path`` of a safetensors model of ``model``'s architecture)."""
+
+    checkpoint_id: str | None = None
+    """Start the created job from this Cortex checkpoint (``cp_<uuid>``) of the training job
+    ``source_job_id``, e.g. a fine-tune of ``model`` into a domain specialist. Cortex starts a sampling
+    job only from a ``weights-only`` checkpoint. Excludes ``external_stage_path``."""
+
+    source_job_id: str | None = None
+    """Cortex job whose checkpoint store holds ``checkpoint_id``. It may have been cancelled since."""
+
+    num_gpus: int = Field(8, ge=1)
+    """GPUs of the created sampling job."""
+
+    gpu_memory_utilization: float = Field(0.85, gt=0, le=1)
+    """vLLM GPU memory fraction of the created sampling job."""
+
+    vllm_config: dict[str, Any] = {}
+    """vLLM engine settings of the created sampling job (e.g. ``tensor_parallel_size``)."""
+
+    max_seq_len: int | None = Field(None, ge=2)
+    """Context of the created sampling job. Defaults to the orchestrator's ``seq_len`` + 1: Cortex scores
+    a prompt only when it is shorter than the window, and a scored sample can be ``seq_len`` long."""
+
+    max_concurrency: int = Field(64, ge=1)
+    """Prefill-scoring requests the proxy keeps in flight on the sampling job."""
+
+    @model_validator(mode="after")
+    def validate_job(self):
+        if (self.job_id is None) == (self.model is None):
+            raise ValueError(f"Teacher {self.name!r}: set exactly one of job_id (attach) and model (create).")
+        if self.external_stage_path is not None:
+            if self.model is None:
+                raise ValueError(f"Teacher {self.name!r}: external_stage_path needs model (the created job's model).")
+            if not self.external_stage_path.startswith("@"):
+                raise ValueError(
+                    f"Teacher {self.name!r}: external_stage_path must be a fully qualified stage path starting "
+                    f"with '@', got {self.external_stage_path!r}."
+                )
+        if (self.checkpoint_id is None) != (self.source_job_id is None):
+            raise ValueError(f"Teacher {self.name!r}: set checkpoint_id and source_job_id together.")
+        if self.checkpoint_id is not None:
+            if self.model is None:
+                raise ValueError(f"Teacher {self.name!r}: checkpoint_id needs model (the created job's model).")
+            if self.external_stage_path is not None:
+                raise ValueError(f"Teacher {self.name!r}: set at most one of checkpoint_id and external_stage_path.")
+            if CHECKPOINT_ID.fullmatch(self.checkpoint_id) is None:
+                raise ValueError(
+                    f"Teacher {self.name!r}: checkpoint_id must be a cp_<uuid> Cortex checkpoint id, "
+                    f"got {self.checkpoint_id!r}."
+                )
+        return self
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}/v1"
+
+
+class CortexCheckpointConfig(BaseConfig):
+    interval: int | None = Field(None, ge=1)
+    """Save a checkpoint of the training sub-job, with the orchestrator's state, every this many
+    steps and after the last step. None saves none."""
+
+    checkpoint_type: Literal["weights-only", "resumable"] = "resumable"
+    """``resumable`` saves the weights with the optimizer and training state, which a run resumes
+    from. ``weights-only`` saves Hugging Face model files that a Cortex sampling job can start from;
+    a run resumes from one only with ``cortex.resume.allow_weights_only``."""
+
+
+class CortexResumeConfig(BaseConfig):
+    """Resume the run (same ``run.name``) from a checkpoint in its ``cortex_checkpoints.jsonl``."""
+
+    checkpoint: int | str = "latest"
+    """``latest``, the step of a checkpoint, or its Cortex checkpoint id (``cp_<uuid>``)."""
+
+    job: Literal["new", "attach"] = "new"
+    """``new`` creates a Cortex job and loads the checkpoint from the job that saved it (``source_job_id``).
+    ``attach`` loads it into ``cortex.job_id``, else into the previous launch's job, which must still run."""
+
+    allow_weights_only: bool = False
+    """Resume without the optimizer state: from a ``weights-only`` checkpoint, or from a ``resumable`` one
+    into a training sub-job of another GPU count (a ``new`` job). AdamW restarts from zero moments, so the
+    run departs from the trajectory it would have taken."""
+
+    @field_validator("checkpoint")
+    @classmethod
+    def validate_checkpoint(cls, checkpoint: int | str) -> int | str:
+        if isinstance(checkpoint, str) and checkpoint.isdigit():
+            checkpoint = int(checkpoint)
+        if isinstance(checkpoint, int):
+            if checkpoint < 1:
+                raise ValueError(f"cortex.resume.checkpoint step must be >= 1, got {checkpoint}.")
+            return checkpoint
+        if checkpoint != "latest" and CHECKPOINT_ID.fullmatch(checkpoint) is None:
+            raise ValueError(
+                f"cortex.resume.checkpoint must be 'latest', a step, or a cp_<uuid> checkpoint id, got {checkpoint!r}."
+            )
+        return checkpoint
+
+
+class CortexWorkerResume(BaseConfig):
+    """The checkpoint the worker loads before it serves, resolved by the launcher."""
+
+    step: int = Field(ge=1)
+    """Step of the checkpoint: the worker offers policy v{step} and trains from step + 1."""
+
+    checkpoint_id: str
+
+    source_job_id: str | None = None
+    """Job whose checkpoint store holds the checkpoint, when it is not the worker's job."""
+
+
 class CortexConfig(BaseConfig):
     connection: CortexConnectionConfig = Field(default_factory=CortexConnectionConfig)
 
@@ -108,11 +282,20 @@ class CortexConfig(BaseConfig):
 
     sampling: CortexSamplingConfig = CortexSamplingConfig()
 
+    teachers: list[CortexTeacherConfig] = []
+    """Frozen teachers of the ``opd`` envs, one Cortex sampling job and one local proxy each."""
+
+    checkpoint: CortexCheckpointConfig = CortexCheckpointConfig()
+    """Periodic checkpoints of the training sub-job, kept in the Cortex job's checkpoint store."""
+
+    resume: CortexResumeConfig | None = None
+    """Resume the run from one of its checkpoints. None starts from scratch."""
+
     job_id: str | None = None
     """Attach to this running Cortex job instead of creating one. An attached job is never cancelled."""
 
     keep_job: bool = False
-    """Leave the created Cortex job running when the launcher exits."""
+    """Leave the created Cortex jobs (the policy's and the teachers') running when the launcher exits."""
 
     image_tag: str | None = None
     """Pin the job's zones to this Cortex backend build (the create body's ``debug.job.image_tag``).
@@ -142,6 +325,10 @@ class CortexConfig(BaseConfig):
         return f"http://{self.host}:{self.port}/v1"
 
 
+TRAINING_FINISHED = "cortex_training.finished"
+"""Marker the Cortex worker writes to the run directory once it has trained (and checkpointed) the last step."""
+
+
 class CortexWorkerConfig(BaseConfig):
     """The Cortex worker stands in for the trainer and the inference server: it trains on the
     orchestrator's batches through the Cortex training sub-job and serves the policy from the
@@ -160,6 +347,28 @@ class CortexWorkerConfig(BaseConfig):
     renderer: RendererConfig
     """Renderer for the chat-completions route (evals), matching the orchestrator's."""
 
+    loss_components: list[LossComponent] = ["rl"]
+    """Loss components the train envs' algorithms route tokens to."""
+
+    resume: CortexWorkerResume | None = None
+    """Load this checkpoint and sync it to the sampler before serving. None serves the job's initial policy."""
+
+
+class CortexTeacherProxyConfig(BaseConfig):
+    """One teacher proxy: prime-rl's prefill-scoring route in front of a Cortex sampling job."""
+
+    cortex: CortexConfig
+
+    teacher: CortexTeacherConfig
+
+    job_id: str
+    """Cortex sampling job the proxy attaches to."""
+
+    max_model_len: int
+    """Context of the sampling job: a scored sequence must be shorter."""
+
+    log_level: str = "info"
+
 
 class CortexRLConfig(RLConfig):
     cortex: CortexConfig = Field(default_factory=CortexConfig)
@@ -175,7 +384,13 @@ class CortexRLConfig(RLConfig):
         if self.weight_broadcast.type != "filesystem":
             raise ValueError("Cortex runs hand weights over through the filesystem broadcast handshake.")
         if self.ckpt is not None or self.resume is not None:
-            raise ValueError("Cortex runs do not checkpoint: remove [ckpt] and [resume].")
+            raise ValueError(
+                "Cortex runs checkpoint with [cortex.checkpoint] and resume with [cortex.resume], which also "
+                "checkpoint and resume the orchestrator: remove [ckpt] and [resume]."
+            )
+        resume = self.cortex.resume
+        if resume is not None and resume.job == "new" and self.cortex.job_id is not None:
+            raise ValueError("cortex.resume.job = 'new' creates the Cortex job: unset cortex.job_id, or attach.")
 
         model = self.trainer.model
         if model.lora is not None:
@@ -186,12 +401,22 @@ class CortexRLConfig(RLConfig):
             raise ValueError("Use cortex.training.sp_size for sequence parallelism; trainer.model.cp must be 1.")
         if not isinstance(model.ep, int):
             raise ValueError("Set trainer.model.ep explicitly: it becomes the Cortex training sub-job's ep_size.")
-        if self.cortex.training.model_provider != "prime_rl":
+        if not self.cortex.training.moe:
             # Dense model on Cortex's default provider: no MoE expert/sequence parallelism.
             if model.ep != 1:
                 raise ValueError("The default provider has no expert parallelism: set trainer.model.ep = 1.")
             if self.cortex.training.sp_size != 1:
                 raise ValueError("The default provider has no sequence parallelism: set cortex.training.sp_size = 1.")
+        else:
+            if self.cortex.training.num_gpus % model.ep != 0:
+                raise ValueError(
+                    f"trainer.model.ep ({model.ep}) must divide cortex.training.num_gpus "
+                    f"({self.cortex.training.num_gpus})."
+                )
+            if model.reduce_dtype != "float32":
+                raise ValueError(
+                    "Cortex always reduces gradients in fp32: set trainer.model.reduce_dtype = 'float32'."
+                )
         if self.trainer.enable_router_replay:
             raise ValueError("Router replay is not wired to Cortex.")
 
@@ -221,3 +446,76 @@ class CortexRLConfig(RLConfig):
             raise ValueError("The Cortex worker serves the admin routes itself: unset admin_base_url.")
         client.base_url = self.cortex.base_url
         return self
+
+    @model_validator(mode="after")
+    def validate_cortex_algorithms(self):
+        """Every train env's algorithm must route its tokens to a loss Cortex runs, and every
+        ``opd`` teacher must be one of the Cortex teacher proxies."""
+        teachers = {teacher.base_url: teacher for teacher in self.cortex.teachers}
+        names = [teacher.name for teacher in self.cortex.teachers]
+        ports = [teacher.port for teacher in self.cortex.teachers]
+        if len(set(names)) != len(names):
+            raise ValueError(f"cortex.teachers names must be unique, got {names}.")
+        if len(set(ports)) != len(ports) or self.cortex.port in ports:
+            raise ValueError(
+                f"cortex.teachers ports ({ports}) must be unique and differ from the Cortex worker's"
+                f" ({self.cortex.port})."
+            )
+        for teacher in self.cortex.teachers:
+            if self.teacher_max_seq_len(teacher) <= self.orchestrator.seq_len:
+                raise ValueError(
+                    f"Teacher {teacher.name!r}: max_seq_len ({teacher.max_seq_len}) must exceed the orchestrator's "
+                    f"seq_len ({self.orchestrator.seq_len}) to score a full-length sample."
+                )
+
+        used = set()
+        for env in self.orchestrator.train.source:
+            algo = env.algo
+            if algo.action_loss_type == "ce" or algo.type == "echo":
+                raise ValueError(
+                    f"Train env {env.resolved_name!r} runs {algo.type}, which trains with the ce loss component: "
+                    "Cortex's grpo loss has no ce term."
+                )
+            if algo.type == "opsd":
+                raise ValueError(
+                    f"Train env {env.resolved_name!r} runs opsd, which prefill-scores against the live policy: "
+                    "the Cortex worker does not serve prompt log-probs. Use opd with a cortex.teachers proxy."
+                )
+            if not isinstance(algo, OPDAlgoConfig):
+                continue
+            teacher = teachers.get(algo.teacher.base_url.rstrip("/"))
+            if teacher is None:
+                raise ValueError(
+                    f"Train env {env.resolved_name!r}: algo.teacher.base_url ({algo.teacher.base_url}) is not a Cortex"
+                    f" teacher proxy; configured proxies: {sorted(teachers) or 'none (set [[cortex.teachers]])'}."
+                )
+            if algo.teacher.name != teacher.name:
+                raise ValueError(
+                    f"Train env {env.resolved_name!r}: algo.teacher.name ({algo.teacher.name!r}) must be the name "
+                    f"of the proxy at {teacher.base_url} ({teacher.name!r})."
+                )
+            used.add(teacher.name)
+        unused = [name for name in names if name not in used]
+        if unused:
+            raise ValueError(f"cortex.teachers {unused} score no train env: remove them or point an opd env at them.")
+
+        if (
+            "ref_kl" in self.loss_components
+            and "rl" in self.loss_components
+            and self.cortex.training.ref_kl.trust_region
+            and isinstance(self.trainer.loss, IPOLossConfig)
+        ):
+            raise ValueError(
+                "cortex.training.ref_kl.trust_region sets prob_diff_mask_max_neg, which the ipo loss's trust region "
+                "already sets for every token of a mixed rl + ref_kl run: use the cispo loss or drop trust_region."
+            )
+        return self
+
+    @property
+    def loss_components(self) -> list[LossComponent]:
+        """The loss components the train envs route their action tokens to."""
+        components = {env.algo.action_loss_type for env in self.orchestrator.train.source}
+        return [component for component in ("rl", "ref_kl") if component in components]
+
+    def teacher_max_seq_len(self, teacher: CortexTeacherConfig) -> int:
+        return teacher.max_seq_len or self.orchestrator.seq_len + 1

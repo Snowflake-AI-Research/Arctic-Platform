@@ -1,0 +1,84 @@
+# Qwen3.5-4B on-policy distillation from Qwen3.8-27B on the i3_math taskset: prime-rl's `opd` algorithm,
+# with the frozen teacher served from its own Cortex sampling job behind a local teacher proxy. The policy
+# samples one rollout per problem (group_size 1: OPD needs no group baseline); the teacher prefill-scores
+# it, and every sampled token is trained toward the teacher with the advantage
+# clip(log pi_teacher - log pi, -5, 5) — no reward, so no difficulty filter. The teacher must share the
+# policy's tokenizer: it scores the policy's token ids. One 8-GPU training sub-job, one 8-GPU policy
+# sampling sub-job and one 8-GPU teacher sampling job. Needs the i3_math env package in the venv
+# (prime-rl's `uv sync --all-packages` installs every env package).
+#
+#   python -m arctic_platform.integrations.prime_rl.rl \
+#     @ arctic_platform/integrations/prime_rl/examples/qwen3.5-4b/math-i3-opd.toml
+
+seq_len = 49152
+max_steps = 400
+
+[log]
+level = "debug"
+
+[model]
+name = "Qwen/Qwen3.5-4B"
+
+[monitors.wandb]
+project = "prime_rl_cortex_training"
+
+[trainer.model]
+attn = "auto"
+ep = 1
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.optim]
+type = "adamw"
+lr = 1e-6
+
+# A pure-opd run has no rl tokens, so the loss block only has to be one Cortex maps.
+[trainer.loss]
+type = "cispo"
+ratio_low = 0.0
+ratio_high = 3.0
+
+[orchestrator]
+batch_size = 256   # 256 problems x group_size 1 = 256 rollouts/step
+max_off_policy_steps = 1
+
+[orchestrator.train]
+group_size = 1
+
+[orchestrator.train.algo]
+type = "opd"
+teacher.name = "Qwen/Qwen3.8-27B"
+teacher.base_url = "http://localhost:8001/v1"   # the [[cortex.teachers]] proxy below
+
+[orchestrator.concurrency]
+initial_inflight = 256
+
+[orchestrator.train.sampling]
+max_completion_tokens = 40960
+
+[[orchestrator.train.source]]
+name = "math"
+env.taskset.id = "i3_math"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+curriculum.sampler = { type = "standard" }
+
+[cortex.training]
+model_provider = "default"
+
+[cortex.training.ref_kl]
+adv_clip = 5.0
+
+[cortex.sampling.vllm_config]
+tensor_parallel_size = 1
+
+[[cortex.teachers]]
+name = "Qwen/Qwen3.8-27B"
+model = "Qwen/Qwen3.8-27B"
+port = 8001
+num_gpus = 8
+vllm_config = { tensor_parallel_size = 2 }
+
+[cortex.checkpoint]
+interval = 100

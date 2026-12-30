@@ -1,0 +1,138 @@
+# Multi-teacher on-policy distillation (MOPD, arXiv:2606.30406) of the Qwen3.6-35B-A3B MoE from three frozen
+# domain specialists of the same base, one per train env: math (i3_math), logic (i3_logic) and Wikipedia
+# trivia (triviaqa, closed-book, exact match). Each teacher starts from a weights-only Cortex checkpoint of
+# a fine-tune of Qwen3.6-35B-A3B: replace the placeholder checkpoint_id / source_job_id with the checkpoint
+# and the training job that saved it. As in the paper: group_size 1, no difficulty filter, the per-token
+# advantage clip(log pi_teacher - log pi, -5, 5), the one-sided trust region and the 1e-3 squared-log-ratio
+# term (trust_region), a constant 2e-6 learning rate and up to 4 off-policy steps.
+#
+# The training sub-job takes the Cortex catalog's H200 shape of the model (8 GPUs, sp 4, ep 8, the arctic
+# provider, ZeRO-2, FlashAttention-3, full activation checkpointing, no activation offloading). The policy
+# samples on 2 GPUs and each teacher on 1 (TP 1): 13 GPUs. Needs the i3_math, i3_logic and triviaqa env
+# packages in the venv (prime-rl's `uv sync --all-packages` installs every env package) and Docker on the
+# launcher host.
+#
+#   python -m arctic_platform.integrations.prime_rl.rl \
+#     @ arctic_platform/integrations/prime_rl/examples/qwen3.6-35b-a3b/math-logic-trivia-mopd.toml
+
+seq_len = 16384
+max_steps = 200
+
+[model]
+name = "Qwen/Qwen3.6-35B-A3B"
+
+[monitors.wandb]
+project = "prime_rl_cortex_training"
+
+[trainer.model]
+attn = "flash_attention_3"
+ep = 8
+ac_offloading = "None"  # prime-rl offloads activations by default
+
+[trainer.model.ac]
+freq = 1
+
+[trainer.optim]
+type = "adamw"
+lr = 2e-6
+
+[trainer.loss]
+type = "cispo"
+ratio_low = 0.0
+ratio_high = 3.0
+
+[orchestrator]
+batch_size = 64
+max_off_policy_steps = 4
+
+[orchestrator.train]
+group_size = 1
+
+[orchestrator.concurrency]
+initial_inflight = 64
+
+[orchestrator.train.sampling]
+max_completion_tokens = 8192
+
+[[orchestrator.train.source]]
+name = "math"
+env.taskset.id = "i3_math"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+curriculum.sampler = { type = "standard" }
+algo.type = "opd"
+algo.teacher.name = "teacher-math"
+algo.teacher.base_url = "http://localhost:8001/v1"
+
+[[orchestrator.train.source]]
+name = "logic"
+env.taskset.id = "i3_logic"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+curriculum.sampler = { type = "standard" }
+algo.type = "opd"
+algo.teacher.name = "teacher-logic"
+algo.teacher.base_url = "http://localhost:8002/v1"
+
+[[orchestrator.train.source]]
+name = "trivia"
+env.taskset.id = "triviaqa"
+env.taskset.shots = 0
+env.agent.harness.id = "null"
+# triviaqa denies its tasks all network access, a policy only a container runtime (docker, podman, prime)
+# enforces: the subprocess runtime fails every episode with "task N requires a network policy".
+env.agent.runtime.type = "docker"
+curriculum.sampler = { type = "standard" }
+algo.type = "opd"
+algo.teacher.name = "teacher-wiki"
+algo.teacher.base_url = "http://localhost:8003/v1"
+
+[cortex.training]
+model_provider = "arctic"
+num_gpus = 8
+sp_size = 4
+zero_stage = 2
+
+[cortex.training.ref_kl]
+adv_clip = 5.0
+trust_region = true
+
+[cortex.sampling]
+num_gpus = 2
+gpu_memory_utilization = 0.8
+
+[cortex.sampling.vllm_config]
+tensor_parallel_size = 1
+
+[[cortex.teachers]]
+name = "teacher-math"
+model = "Qwen/Qwen3.6-35B-A3B"
+checkpoint_id = "cp_00000000-0000-0000-0000-000000000001"
+source_job_id = "MATH-TEACHER-TRAINING-JOB"
+port = 8001
+num_gpus = 1
+gpu_memory_utilization = 0.8
+vllm_config = { tensor_parallel_size = 1 }
+
+[[cortex.teachers]]
+name = "teacher-logic"
+model = "Qwen/Qwen3.6-35B-A3B"
+checkpoint_id = "cp_00000000-0000-0000-0000-000000000002"
+source_job_id = "LOGIC-TEACHER-TRAINING-JOB"
+port = 8002
+num_gpus = 1
+gpu_memory_utilization = 0.8
+vllm_config = { tensor_parallel_size = 1 }
+
+[[cortex.teachers]]
+name = "teacher-wiki"
+model = "Qwen/Qwen3.6-35B-A3B"
+checkpoint_id = "cp_00000000-0000-0000-0000-000000000003"
+source_job_id = "WIKI-TEACHER-TRAINING-JOB"
+port = 8003
+num_gpus = 1
+gpu_memory_utilization = 0.8
+vllm_config = { tensor_parallel_size = 1 }
+
+[cortex.checkpoint]
+interval = 50

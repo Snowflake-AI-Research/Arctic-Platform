@@ -203,6 +203,7 @@ def jobs_module(monkeypatch):
         "prime_rl": {},
         "prime_rl.configs": {},
         "prime_rl.utils": {},
+        "prime_rl.configs.algorithm": {"OPDAlgoConfig": type("OPDAlgoConfig", (Base,), {})},
         "prime_rl.configs.rl": {"RLConfig": Base},
         "prime_rl.configs.trainer": {
             name: type(name, (Base,), {})
@@ -216,6 +217,7 @@ def jobs_module(monkeypatch):
         },
         "prime_rl.utils.config": {"BaseConfig": Base},
         "prime_rl.utils.logger": {"get_logger": lambda: logging.getLogger("prime_rl")},
+        "prime_rl.utils.pathing": {name: None for name in ("get_all_ckpt_steps", "get_ckpt_dir", "get_step_path")},
         "renderers": {"RendererConfig": Base},
     }
     if importlib.util.find_spec("prime_rl") is None:
