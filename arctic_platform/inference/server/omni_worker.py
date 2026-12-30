@@ -251,6 +251,32 @@ def _validate_audio_request(prompt: Any, sampling_params: dict[str, Any]) -> dic
     return request
 
 
+def _stand_in_for_unloadable_opencv() -> None:
+    """Let a module-level ``import cv2`` succeed when OpenCV is installed but cannot load.
+
+    ``vllm_omni.entrypoints.openai`` imports vLLM-Omni's whole API server, whose video-depth helpers import cv2 at
+    module level, though speech never calls it. An image whose OpenCV build needs a missing system library (libGL)
+    would fail every speech request on that import, so cv2 becomes a module that raises the original error on use.
+    """
+    import sys
+    import types
+
+    if "cv2" in sys.modules:
+        return
+    try:
+        import cv2  # noqa: F401
+    except ImportError as error:
+        reason = f"OpenCV cannot be loaded in this image: {error}"
+        stand_in = types.ModuleType("cv2")
+
+        def _unavailable(name: str) -> Any:
+            raise ImportError(reason)
+
+        stand_in.__getattr__ = _unavailable  # type: ignore[method-assign]
+        sys.modules["cv2"] = stand_in
+        logger.warning("%s; speech serving goes on without it", reason)
+
+
 def wav_sample_rate(data: bytes) -> int:
     """The sample rate in a WAV file's ``fmt `` chunk; ``ValueError`` when *data* is not a WAV file."""
     if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
@@ -960,6 +986,7 @@ class OmniInferenceWorker:
         request = _validate_audio_request(prompt, sampling_params)
         if self.engine is None or self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"OmniInferenceWorker is not ready (state {self.state.value})")
+        _stand_in_for_unloadable_opencv()
         from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 
         server = self._speech_server()

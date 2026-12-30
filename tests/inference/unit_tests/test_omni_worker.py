@@ -1770,3 +1770,35 @@ def test_the_sample_rate_is_read_from_the_wav_header():
     assert omni_worker.wav_sample_rate(_wav(8000)) == 8000
     with pytest.raises(ValueError, match="not a WAV file"):
         omni_worker.wav_sample_rate(b"ID3" + b"\x00" * 20)
+
+
+class _UnloadableOpenCV(importlib.abc.MetaPathFinder):
+    """``import cv2`` fails as an OpenCV build without its libGL does."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "cv2":
+            raise ImportError("libGL.so.1: cannot open shared object file: No such file or directory")
+        return None
+
+
+def test_speech_is_served_when_opencv_is_installed_but_cannot_load(fake_speech, monkeypatch):
+    monkeypatch.delitem(sys.modules, "cv2", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_UnloadableOpenCV(), *sys.meta_path])
+    worker = _ready_worker()
+
+    result = _run(worker.generate("hi", {"output_modality": "audio"}))
+
+    assert result["media"][0]["format"] == "wav"
+    # A module-level import of cv2 now succeeds; using it raises why OpenCV cannot load.
+    import cv2
+
+    with pytest.raises(ImportError, match="OpenCV cannot be loaded in this image: libGL.so.1"):
+        cv2.imread("x.png")
+
+
+def test_a_loadable_opencv_is_left_as_it_is(fake_speech, monkeypatch):
+    opencv = types.ModuleType("cv2")
+    monkeypatch.setitem(sys.modules, "cv2", opencv)
+    worker = _ready_worker()
+    _run(worker.generate("hi", {"output_modality": "audio"}))
+    assert sys.modules["cv2"] is opencv
