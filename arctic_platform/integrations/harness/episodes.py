@@ -82,6 +82,7 @@ class Session:
     messages: list[dict[str, Any]] = field(default_factory=list)
     raw_messages: list[dict[str, Any]] = field(default_factory=list)
     assistant: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] = field(default_factory=list)
     api_key: str | None = None
 
 
@@ -233,6 +234,7 @@ def remember(
     session.raw_messages = raw
     session.messages = [canonical_message(message) for message in raw]
     session.assistant = canonical_message(assistant_message)
+    session.tools = list(body.get("tools") or [])
     return episode
 
 

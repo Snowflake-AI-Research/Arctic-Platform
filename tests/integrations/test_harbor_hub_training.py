@@ -225,8 +225,7 @@ def test_held_out_tasks_are_never_trained_on_and_the_split_is_repeatable():
     assert len(eval_tasks) == 3 and not set(train_tasks) & set(eval_tasks)
     assert sorted(train_tasks + eval_tasks) == sorted(tasks)
     assert train.split_tasks(tasks, 3) == (train_tasks, eval_tasks)
-    with pytest.raises(ValueError, match="leaves none"):
-        train.split_tasks(tasks, 10)
+    assert train.split_tasks(tasks, 10)[0] == []
 
 
 def test_batches_cover_every_task_before_repeating_one():
@@ -246,6 +245,7 @@ def test_batches_cover_every_task_before_repeating_one():
         (dict(num_eval_tasks=8, eval_dataset="org/other"), "not both"),
         (dict(max_steps=0), "only evaluates"),
         (dict(training_gpus=0), "training_gpus=0 can only evaluate"),
+        (dict(max_steps=0, num_eval_tasks=8, imitate="run"), "nothing to imitate for"),
         (dict(learning_rat=1e-5), "learning_rat: not a setting; did you mean learning_rate?"),
         (dict(start_from=dict(job="j")), "start_from"),
     ],
@@ -414,6 +414,53 @@ def test_the_cortex_job_outlasts_a_hub_queue_unless_the_connection_says_otherwis
     assert [backend.idle_timeout_seconds for backend in planned] == [5400, 600]
 
 
+class _Tokenizer:
+    """One token per character. ``rewrites`` drops earlier assistant turns' thinking, as Qwen3's template does."""
+
+    def __init__(self, rewrites=False):
+        self.rewrites = rewrites
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=False, tokenize=False):
+        text = f"({','.join(t['function']['name'] for t in tools or [])})"
+        for index, message in enumerate(messages):
+            content = message["content"]
+            if self.rewrites and message["role"] == "assistant" and index < len(messages) - 1:
+                content = content.replace("hm ", "")
+            text += f"<{message['role'][0]}>{content}|"
+        return text + ("<a>" if add_generation_prompt else "")
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(char) for char in text]
+
+
+def _trained_text(sequence):
+    return "".join(chr(label) if label != IGNORE_INDEX else "." for label in sequence.labels)
+
+
+@pytest.mark.parametrize(
+    "rewrites, trained",
+    [(False, ["........hm ls|.......done|"]), (True, ["........hm ls|", "...................done|"])],
+)
+def test_imitation_trains_the_assistant_turns_of_solved_rollouts(tmp_path, rewrites, trained):
+    messages = [
+        dict(role="user", content="q"),
+        dict(role="assistant", content="hm ls"),
+        dict(role="tool", content=""),
+        dict(role="assistant", content="done"),
+    ]
+    for stem, task, reward in (("a", "org/a", 1.0), ("b", "org/failed", 0.0), ("c", "org/held-out", 1.0)):
+        rollout = HubRollout([], reward, {}, messages=messages, tools=[dict(function=dict(name="b"))])
+        train.save_rollout(tmp_path / "trajectories/step_0/eval", stem, task, rollout, Grade(reward, {}))
+    found = train.imitation_sequences(str(tmp_path), {"org/held-out"}, _Tokenizer(rewrites), {}, 100)
+    # Only the assistant turns are trained, each once, whether or not the template rewrites the turns before it.
+    texts = [_trained_text(sequence) for sequence in found]
+    assert [text.strip(".") for text in texts] == [text.strip(".") for text in trained]
+    assert "".join(texts).replace(".", "") == "hm ls|done|"
+    assert all(sequence.advantage == 1.0 for sequence in found)
+    with pytest.raises(ValueError, match="no solved rollout"):
+        train.imitation_sequences(str(tmp_path), {"org/held-out", "org/a"}, _Tokenizer(), {}, 100)
+
+
 class _Runner:
     """Grades every group half right, and remembers which tasks each training step ran."""
 
@@ -491,6 +538,22 @@ def test_a_run_that_stopped_before_its_first_checkpoint_starts_over(tmp_path, fa
     assert (tmp_path / "run/metrics.jsonl").read_text() == ""
     assert not list((tmp_path / "run/trajectories").iterdir())
     assert {path.name for path in (tmp_path / "run").glob("set-aside/*/*")} >= {"step_0", "step_1"}
+
+
+def test_a_new_run_imitates_before_it_evaluates_and_a_resumed_one_does_not(tmp_path, monkeypatch):
+    sizes = []
+    monkeypatch.setattr(
+        train, "train_step", lambda c, kwargs, **k: sizes.append(len(kwargs["input_ids"])) or ({"avg_loss": 0.0}, {})
+    )
+    config = train.HubTrainingConfig(max_steps=1, groups_per_batch=2, group_size=2, num_eval_tasks=1)
+    plan = types.SimpleNamespace(dataset="org/data", train_tasks=[("org/t", "")], eval_tasks=[("org/held-out", "")])
+    sequences = [_sequence(4) for _ in range(9)]
+    train.train(config, _TrainingClient(), _Runner(), 0, plan, tmp_path, ranks=2, imitation=sequences)
+    # The ninth is too few for two ranks, so it joins the last full batch.
+    assert sizes[:2] == [4, 5]
+    sizes.clear()
+    train.train(config, _TrainingClient(), _Runner(), 0, plan, tmp_path, ranks=2, imitation=sequences, done=1)
+    assert sizes == []
 
 
 def test_only_the_same_run_can_be_resumed_and_only_once_it_stopped(tmp_path):
