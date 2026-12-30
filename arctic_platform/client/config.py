@@ -292,10 +292,27 @@ class ArcticClientConfig(BaseModel):
         default_factory=OnPremConfig, discriminator="type", description="Backend-specific settings."
     )
 
+    cortex_job: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "cortex: the create-job body to send as it is, ``sub_job_configs`` and optionally ``hardware``, such as "
+            "one from the Cortex Training model catalog. ``training`` and ``sampling`` are then not used, except "
+            "that ``training.peft`` is the job's adapter, which decides how weights are synced."
+        ),
+    )
+
     # Reconnect: attach to pre-existing jobs instead of creating new ones.
     training_job_id: JobId | None = None
     sampling_job_id: JobId | None = None
     log_prob_job_id: JobId | None = None
+
+    @model_validator(mode="after")
+    def _read_the_job_s_adapter(self) -> Self:
+        for sub_job in (self.cortex_job or {}).get("sub_job_configs", ()):
+            if sub_job.get("job_type") == "training":
+                peft = (sub_job.get("training_config") or {}).get("peft_config")
+                self.training = self.training.model_copy(update={"peft": peft})
+        return self
 
     @model_validator(mode="after")
     def _check_backend_supports_peft(self) -> Self:
@@ -360,6 +377,8 @@ class ArcticClientConfig(BaseModel):
         DeepSpeed ``ds_config`` / ``ds_worker_config`` here (temporary — drop once
         Neutrino accepts the canonical nesting directly).
         """
+        if self.cortex_job is not None:
+            return deepcopy(self.cortex_job["sub_job_configs"])
         subs: list[dict[str, Any]] = []
         if self.sampling_gpus > 0:
             subs.append(self._cortex_inference_sub_job("sampling", self.sampling_gpus))

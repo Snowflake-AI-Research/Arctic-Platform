@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -85,9 +86,12 @@ GradedGroup = list[tuple[HubRollout, Grade]]
 # provisioning the GPUs and running the step.
 _RESPONSE_BYTES_PER_TOKEN = 18
 _RESPONSE_CAP_BYTES = 128 * 1024 * 1024
+# Placing a job's GPUs can take most of an hour when the pool is busy.
+_JOB_READY_TIMEOUT_S = 3600.0
 # Waits before rerunning a step Hub graded none of, as in an outage longer than Hub's own request retries.
 _STEP_RETRY_DELAYS_S = (60.0, 300.0)
 # A save's result names its checkpoint only inside the stage path.
+_MODULE_NAMES = re.compile(r"[\w.]+(,[\w.]+)*")
 _CHECKPOINT_ID = re.compile(r"/checkpoints/(cp_[0-9a-fA-F-]+)/")
 
 
@@ -127,7 +131,7 @@ class HubTrainingConfig(BaseModel):
     # Start from these weights instead of model_name's: a run directory (its last checkpoint) or a job's checkpoint.
     # The optimizer starts fresh.
     start_from: str | Checkpoint | None = None
-    # 0 trains the full weights. Targets are all-linear or comma-separated module names.
+    # 0 trains the full weights. Targets are all-linear, comma-separated module names, or a pattern.
     lora_rank: int = Field(32, ge=0)
     lora_target_modules: str = "all-linear"
     learning_rate: float = Field(5e-5, gt=0)
@@ -161,7 +165,8 @@ class HubTrainingConfig(BaseModel):
         if self.lora_rank == 0:
             return 0, None
         targets = self.lora_target_modules
-        return self.lora_rank, targets if targets == "all-linear" else targets.split(",")
+        names_modules = targets != "all-linear" and _MODULE_NAMES.fullmatch(targets)
+        return self.lora_rank, targets.split(",") if names_modules else targets
 
     @model_validator(mode="after")
     def _refuse_what_would_fail_on_the_gpus(self) -> HubTrainingConfig:
@@ -292,7 +297,24 @@ def cortex_metrics(*results: dict) -> dict[str, float]:
     }
 
 
-def build_client_config(config: HubTrainingConfig, backend: CortexConfig) -> ArcticClientConfig:
+def build_client_config(
+    config: HubTrainingConfig, backend: CortexConfig, job: dict[str, Any] | None = None
+) -> ArcticClientConfig:
+    """The client of a run's Cortex job: ``job`` as it is, or one with the settings Qwen3.5's dense models train with."""
+    if job is not None:
+        job = deepcopy(job)
+        if config.start_from is not None:
+            for sub_job in job["sub_job_configs"]:
+                if sub_job["job_type"] == "training":
+                    sub_job["training_config"]["load_optimizer_states"] = False
+        return ArcticClientConfig(
+            model_name=config.model_name,
+            max_seq_len=config.max_seq_len,
+            training_gpus=config.training_gpus,
+            sampling_gpus=config.sampling_gpus,
+            backend=backend.model_copy(update={"job_ready_timeout": _JOB_READY_TIMEOUT_S}),
+            cortex_job=job,
+        )
     rank, targets = config.lora
     worker: dict[str, Any] = {"attn_implementation": "flash_attention_3", "enable_gradient_checkpointing": True}
     if config.start_from is not None:
@@ -555,8 +577,13 @@ def run(
     run_dir: Path | None = None,
     *,
     check: bool = False,
+    job: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Train on ``dataset``, or with ``check`` only plan the run; return a summary.
+
+    ``job`` is the Cortex job to create, which ``ct train`` takes from the model
+    catalog; ``config`` must agree with it. Without one, the job has settings
+    that suit Qwen3.5's dense models.
 
     Everything that can be checked without GPUs is checked first, and a mistake
     raises ValueError. The run writes its settings, log, metrics, checkpoints,
@@ -595,8 +622,11 @@ def run(
             len(the_plan.eval_tasks),
             run_dir,
         )
-        last = _train_on_cortex(config, backend, the_plan, run_dir)
+        last = _train_on_cortex(config, backend, the_plan, run_dir, job)
         return dict(the_plan.summary(config), run_dir=str(run_dir), last_step=last)
+    except Exception:
+        logger.exception("The run stopped. Once the cause is fixed, resume continues it from its last checkpoint")
+        raise
     finally:
         if restore_sigterm is not None:
             signal.signal(signal.SIGTERM, restore_sigterm)
@@ -604,12 +634,14 @@ def run(
         log_file.close()
 
 
-def _train_on_cortex(config: HubTrainingConfig, backend: CortexConfig, plan: Plan, run_dir: Path) -> dict[str, float]:
+def _train_on_cortex(
+    config: HubTrainingConfig, backend: CortexConfig, plan: Plan, run_dir: Path, job: dict[str, Any] | None
+) -> dict[str, float]:
     # Imported late: it takes seconds, and a mistake in the settings should be reported at once.
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-    with running_client(build_client_config(config, backend), ArcticRLClient) as client:
+    with running_client(build_client_config(config, backend, job), ArcticRLClient) as client:
         (run_dir / "cortex_job").write_text(client.transport.job_id, encoding="utf-8")
         if config.start_from is not None:
             start = resolve_start(config.start_from)

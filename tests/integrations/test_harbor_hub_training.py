@@ -23,7 +23,9 @@ import json
 import pytest
 
 from arctic_platform.client import CortexConfig
+from arctic_platform.client.base import _resolve_weight_format
 from arctic_platform.client.training_loop import IGNORE_INDEX
+from arctic_platform.client.transports.cortex import CortexTransport
 from arctic_platform.integrations.harbor import training as train
 from arctic_platform.integrations.harbor.hub import HubError
 from arctic_platform.integrations.harbor.hub import HubRollout
@@ -189,6 +191,47 @@ def test_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
     assert training["load_optimizer_states"] is False
 
 
+def _catalog_job():
+    """A model catalog job: fields the client config has no setting for, and the hardware to run on."""
+    training = dict(n_gpus=8, max_seq_len=65536, sp_size=8, ep_size=4, peft_config=dict(r=32))
+    return dict(
+        hardware="H200",
+        sub_job_configs=[
+            dict(job_type="training", model_name="org/moe", training_config=training),
+            dict(job_type="sampling", model_name="org/moe", inference_config=dict(n_gpus=8, max_seq_len=65536)),
+        ],
+    )
+
+
+def test_a_catalog_job_is_created_as_it_is(monkeypatch):
+    job = _catalog_job()
+    config = train.HubTrainingConfig(model_name="org/moe", training_gpus=8, sampling_gpus=8, max_seq_len=65536)
+    client_config = train.build_client_config(config, CortexConfig(base_url="http://x", job_comment="me"), job)
+    sent = []
+    transport = CortexTransport(client_config.backend)
+    monkeypatch.setattr(transport, "call", lambda request: sent.append(request.body) or dict(job_id="j"))
+    transport.start(client_config)
+    assert sent == [dict(job, comment="me")]
+
+
+def test_a_catalog_job_syncs_its_adapter_or_its_full_weights():
+    # Cortex refuses to sync a LoRA job's weights in the full-weights format, and stops the sampler.
+    backend, job = CortexConfig(base_url="http://x"), _catalog_job()
+    client = train.build_client_config(train.HubTrainingConfig(), backend, job)
+    assert _resolve_weight_format(client, None) == "lora"
+    del job["sub_job_configs"][0]["training_config"]["peft_config"]
+    client = train.build_client_config(train.HubTrainingConfig(lora_rank=0), backend, job)
+    assert _resolve_weight_format(client, None) is None
+
+
+def test_a_catalog_job_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
+    job = _catalog_job()
+    config = train.HubTrainingConfig(start_from=train.Checkpoint(job="j", checkpoint="cp_1"))
+    (training, _) = train.build_client_config(config, CortexConfig(base_url="http://x"), job).to_cortex()
+    assert training["training_config"]["load_optimizer_states"] is False
+    assert job == _catalog_job()
+
+
 def test_the_cortex_job_outlasts_a_hub_queue_unless_the_connection_says_otherwise(monkeypatch):
     planned = []
     monkeypatch.setattr(train, "plan", lambda dataset, config, backend: planned.append(backend) or _Plan())
@@ -207,4 +250,6 @@ def test_lora_settings_compare_as_cortex_reports_a_job_s_adapter():
     # A start_from checkpoint is refused unless its job's peft_config matches these.
     assert train.HubTrainingConfig().lora == (32, "all-linear")
     assert train.HubTrainingConfig(lora_rank=8, lora_target_modules="q_proj,v_proj").lora == (8, ["q_proj", "v_proj"])
+    assert train.HubTrainingConfig(lora_target_modules="q_proj").lora == (32, ["q_proj"])
+    assert train.HubTrainingConfig(lora_target_modules=r".*\.(q_a|kv)_proj$").lora == (32, r".*\.(q_a|kv)_proj$")
     assert train.HubTrainingConfig(lora_rank=0).lora == (0, None)
