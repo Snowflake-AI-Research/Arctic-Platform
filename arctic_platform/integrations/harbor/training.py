@@ -78,6 +78,7 @@ from arctic_platform.integrations.harbor.hub import RewardNameError
 from arctic_platform.integrations.harbor.hub import dataset_tasks
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import save_rollout
+from arctic_platform.integrations.harbor.report import run_status
 from arctic_platform.integrations.harness.episodes import sequence_from_chain
 from arctic_platform.integrations.harness.episodes import split_chains
 from arctic_platform.integrations.harness.generator import Grade
@@ -98,8 +99,19 @@ _RESPONSE_CAP_BYTES = 128 * 1024 * 1024
 _JOB_READY_TIMEOUT_S = 3600.0
 # Waits before rerunning a step Hub graded none of, as in an outage longer than Hub's own request retries.
 _STEP_RETRY_DELAYS_S = (60.0, 300.0)
-# A save's result names its checkpoint only inside the stage path.
 _MODULE_NAMES = re.compile(r"[\w.]+(,[\w.]+)*")
+# The settings a resumed run may change: they don't affect what the steps behind it trained on.
+_CHANGEABLE_ON_RESUME = {
+    "max_steps",
+    "save_every",
+    "eval_every",
+    "sampling_gpus",
+    "max_concurrent_rollouts",
+    "idle_timeout_minutes",
+    "wandb_project",
+    "wandb_name",
+}
+# A save's result names its checkpoint only inside the stage path.
 _CHECKPOINT_ID = re.compile(r"/checkpoints/(cp_[0-9a-fA-F-]+)/")
 
 
@@ -110,6 +122,7 @@ class Checkpoint(BaseModel):
 
     job: str
     checkpoint: str
+    step: int | None = None
 
 
 class HubTrainingConfig(BaseModel):
@@ -160,7 +173,7 @@ class HubTrainingConfig(BaseModel):
     eval_every: int = Field(5, ge=0)
     eval_group_size: int = Field(2, ge=1)
     # 0 saves only after the last step.
-    save_every: int = Field(10, ge=0)
+    save_every: int = Field(5, ge=0)
     # Orders the training tasks. The held-out tasks don't depend on it, so held-out reward compares across runs.
     seed: int = 0
 
@@ -338,12 +351,20 @@ def cortex_metrics(*results: dict) -> dict[str, float]:
 
 
 def build_client_config(
-    config: HubTrainingConfig, backend: CortexConfig, job: dict[str, Any] | None = None
+    config: HubTrainingConfig,
+    backend: CortexConfig,
+    job: dict[str, Any] | None = None,
+    *,
+    load_optimizer: bool = True,
 ) -> ArcticClientConfig:
-    """The client of a run's Cortex job: ``job`` as it is, or one with the settings Qwen3.5's dense models train with."""
+    """The client of a run's Cortex job: ``job`` as it is, or one with the settings Qwen3.5's dense models train with.
+
+    ``load_optimizer`` is whether a checkpoint it loads brings its optimizer state, which only loads at the GPU
+    count it was saved with.
+    """
     if job is not None:
         job = deepcopy(job)
-        if config.start_from is not None:
+        if not load_optimizer:
             for sub_job in job["sub_job_configs"]:
                 if sub_job["job_type"] == "training":
                     sub_job["training_config"]["load_optimizer_states"] = False
@@ -357,8 +378,7 @@ def build_client_config(
         )
     rank, targets = config.lora
     worker: dict[str, Any] = {"attn_implementation": "flash_attention_3", "enable_gradient_checkpointing": True}
-    if config.start_from is not None:
-        # A checkpoint's optimizer state only loads at the GPU count it was saved with.
+    if not load_optimizer:
         worker["load_optimizer_states"] = False
     return client_config(
         backend=backend,
@@ -456,6 +476,73 @@ def resolve_start(start_from: str | Checkpoint) -> Checkpoint:
     if not lines:
         raise ValueError(f"start_from: {path} lists no checkpoints; is {start_from} a finished run's directory?")
     return Checkpoint.model_validate_json(lines[-1])
+
+
+@dataclass
+class Progress:
+    """How far the run in a directory got: the last checkpoint it can continue from, or step 0 without one."""
+
+    step: int = 0
+    checkpoint: Checkpoint | None = None
+
+
+def saved_progress(run_dir: Path, dataset: str, config: HubTrainingConfig) -> Progress:
+    """What ``resume`` continues from. Raises ValueError if the run is going, or is not the run ``config`` describes."""
+    if not (run_dir / "config.json").exists():
+        return Progress()
+    if run_status(run_dir) == "running":
+        pid = (run_dir / "pid").read_text(encoding="utf-8").strip()
+        raise ValueError(
+            f"resume: process {pid} is still running {run_dir}; if it is something else, delete its pid file"
+        )
+    before = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    now = dict(dataset=dataset, **config.model_dump(mode="json"))
+    changed = sorted(name for name in now if before.get(name) != now[name] and name not in _CHANGEABLE_ON_RESUME)
+    if changed:
+        raise ValueError(f"resume: {', '.join(changed)} changed since {run_dir} started; start a new run instead")
+    path = run_dir / "checkpoints.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    if not lines:
+        return Progress()
+    checkpoint = Checkpoint.model_validate_json(lines[-1])
+    if checkpoint.step is None:
+        raise ValueError(f"resume: {path} does not say which step its checkpoint is of; use start_from instead")
+    return Progress(checkpoint.step, checkpoint)
+
+
+def set_aside_after(run_dir: Path, progress: Progress) -> None:
+    """Take the steps that will run again out of the run's metrics and trajectories."""
+    # Without a checkpoint, the evaluation before the first step runs again too.
+    step = progress.step if progress.checkpoint else -1
+    metrics = run_dir / "metrics.jsonl"
+    if metrics.exists():
+        rows = metrics.read_text(encoding="utf-8").splitlines(keepends=True)
+        metrics.write_text("".join(row for row in rows if json.loads(row)["step"] <= step), encoding="utf-8")
+    aside = run_dir / "set-aside" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    for directory in (run_dir / "trajectories").glob("step_*"):
+        if int(directory.name.removeprefix("step_")) > step:
+            aside.mkdir(parents=True, exist_ok=True)
+            directory.rename(aside / directory.name)
+
+
+def cancel_left_behind(run_dir: Path, backend: CortexConfig) -> None:
+    """Cancel the run's previous Cortex job if it is still up, as after a crash that gave the run no time to."""
+    from arctic_platform.client.requests import cancel_job_request
+    from arctic_platform.client.requests import get_job_request
+    from arctic_platform.client.transports.cortex import _JOB_TERMINAL
+    from arctic_platform.client.transports.cortex import CortexTransport
+
+    path = run_dir / "cortex_job"
+    if not path.exists():
+        return
+    job_id = path.read_text(encoding="utf-8").strip()
+    transport = CortexTransport(backend)
+    try:
+        if str(transport.call(get_job_request(job_id)).get("status")).lower() not in _JOB_TERMINAL:
+            transport.call(cancel_job_request(job_id))
+            logger.info("Cancelled Cortex job %s, which the run left behind", job_id)
+    finally:
+        transport.shutdown()
 
 
 def check_cortex(backend: CortexConfig, config: HubTrainingConfig) -> str:
@@ -559,11 +646,15 @@ def train(
     run_dir: Path,
     ranks: int = 1,
     replay: RouterReplay | None = None,
+    done: int = 0,
 ) -> dict[str, float]:
-    """Evaluate, then train ``max_steps`` steps; return the last step's metrics.
+    """Evaluate, then train up to step ``max_steps``; return the last step's metrics.
 
-    ``ranks`` is how many data-parallel ranks the training job has.
+    ``ranks`` is how many data-parallel ranks the training job has, and ``done``
+    how many steps a resumed run has behind it.
     """
+    logged = run_dir / "metrics.jsonl"
+    evaluated = done > 0 and any(json.loads(row)["step"] == done for row in logged.read_text().splitlines())
     metrics_log = MetricsLog(run_dir, plan.dataset, config)
     traj_root = run_dir / "trajectories"
 
@@ -583,11 +674,13 @@ def train(
             return {}
         return {**rollout_metrics("eval", groups), "time/eval": time.time() - start}
 
-    metrics = evaluate(0)
+    metrics = {} if evaluated else evaluate(done)
     if metrics:
-        metrics_log.log(0, metrics)
+        metrics_log.log(done, metrics)
     task_batches = batches(plan.train_tasks, config.groups_per_batch, config.seed)
-    for step in range(1, config.max_steps + 1):
+    for _ in range(done):
+        next(task_batches)
+    for step in range(done + 1, config.max_steps + 1):
         start = time.time()
         traj_dir = traj_root / f"step_{step}" / "train"
         groups = run_groups(runner, next(task_batches), config.group_size, f"arctic-step{step}", traj_dir)
@@ -619,7 +712,8 @@ def train(
         if replay:
             replay.discard_unused()
         if (config.save_every and step % config.save_every == 0) or step == config.max_steps:
-            line = Checkpoint(job=client.transport.job_id, checkpoint=checkpoint_id(client.save_checkpoint()))
+            saved = checkpoint_id(client.save_checkpoint())
+            line = Checkpoint(job=client.transport.job_id, checkpoint=saved, step=step)
             with (run_dir / "checkpoints.jsonl").open("a", encoding="utf-8") as file:
                 file.write(line.model_dump_json() + "\n")
             logger.info("Step %d: saved checkpoint %s", step, line.checkpoint)
@@ -693,9 +787,13 @@ def run(
     run_dir: Path | None = None,
     *,
     check: bool = False,
+    resume: bool = False,
     job: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Train on ``dataset``, or with ``check`` only plan the run; return a summary.
+
+    ``resume`` continues the run in ``run_dir`` from its last checkpoint, with
+    the optimizer state, or starts it if it has none.
 
     ``job`` is the Cortex job to create, which ``ct train`` takes from the model
     catalog; ``config`` must agree with it. Without one, the job has settings
@@ -712,6 +810,13 @@ def run(
         backend = backend.model_copy(update={"job_comment": f"harbor hub {dataset} {config.model_name}"})
     if backend.idle_timeout_seconds is None:
         backend = backend.model_copy(update={"idle_timeout_seconds": config.idle_timeout_minutes * 60})
+    progress = Progress()
+    if resume:
+        if run_dir is None:
+            raise ValueError("resume: name the directory of the run to continue")
+        progress = saved_progress(run_dir.expanduser(), dataset, config)
+    elif run_dir is not None and (run_dir.expanduser() / "config.json").exists():
+        raise ValueError(f"{run_dir} already holds a run; resume it, or choose another directory")
     the_plan = plan(dataset, config, backend)
     if check:
         return the_plan.summary(config)
@@ -738,7 +843,11 @@ def run(
             len(the_plan.eval_tasks),
             run_dir,
         )
-        last = _train_on_cortex(config, backend, the_plan, run_dir, job)
+        if resume:
+            cancel_left_behind(run_dir, backend)
+            set_aside_after(run_dir, progress)
+            logger.info("Resuming after step %d", progress.step)
+        last = _train_on_cortex(config, backend, the_plan, run_dir, job, progress)
         return dict(the_plan.summary(config), run_dir=str(run_dir), last_step=last)
     except Exception:
         logger.exception("The run stopped. Once the cause is fixed, resume continues it from its last checkpoint")
@@ -777,13 +886,23 @@ def load_tokenizer(model_name: str) -> Any:
 
 
 def _train_on_cortex(
-    config: HubTrainingConfig, backend: CortexConfig, plan: Plan, run_dir: Path, job: dict[str, Any] | None
+    config: HubTrainingConfig,
+    backend: CortexConfig,
+    plan: Plan,
+    run_dir: Path,
+    job: dict[str, Any] | None,
+    progress: Progress,
 ) -> dict[str, float]:
     tokenizer = plan.tokenizer
-    with running_client(build_client_config(config, backend, job), ArcticRLClient) as client:
+    start = progress.checkpoint
+    # A new run takes only the weights of the checkpoint it starts from; a resumed one also takes its optimizer.
+    load_optimizer = start is not None or config.start_from is None
+    if start is None and config.start_from is not None:
+        start = resolve_start(config.start_from)
+    client_settings = build_client_config(config, backend, job, load_optimizer=load_optimizer)
+    with running_client(client_settings, ArcticRLClient) as client:
         (run_dir / "cortex_job").write_text(client.transport.job_id, encoding="utf-8")
-        if config.start_from is not None:
-            start = resolve_start(config.start_from)
+        if start is not None:
             client.load_checkpoint(checkpoint_id=start.checkpoint, source_job_id=start.job)
             client.sync_weights()
             logger.info("Started from checkpoint %s of job %s", start.checkpoint, start.job)
@@ -811,7 +930,8 @@ def _train_on_cortex(
         try:
             runner.start()
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-            return train(config, client, runner, pad_token_id, plan, run_dir, data_parallel_ranks(client), replay)
+            ranks = data_parallel_ranks(client)
+            return train(config, client, runner, pad_token_id, plan, run_dir, ranks, replay, progress.step)
         finally:
             runner.close()
             proxy.stop()
@@ -832,6 +952,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--run-dir", type=Path, help="Where the run writes (default ~/harbor-hub-runs/<dataset>-<time>)."
     )
+    parser.add_argument(
+        "--resume", action="store_true", help="Continue the run in --run-dir from its last checkpoint, if it has one."
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("arctic_platform").setLevel(logging.INFO)
@@ -843,7 +966,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(
                 "no Cortex connection: export ARCTIC_CORTEX_HOST, _DATABASE, _SCHEMA, and _PAT, or use `ct train`"
             ) from None
-        summary = run(args.harbor_hub_dataset, config, backend, args.run_dir, check=args.check)
+        summary = run(args.harbor_hub_dataset, config, backend, args.run_dir, check=args.check, resume=args.resume)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
