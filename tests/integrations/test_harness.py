@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from arctic_platform.integrations.harness.episodes import Episode
 from arctic_platform.integrations.harness.episodes import Session
 from arctic_platform.integrations.harness.episodes import plan_prompt
@@ -29,7 +31,9 @@ from arctic_platform.integrations.harness.generator import rows_for_rollout
 from arctic_platform.integrations.harness.generator import trajectory_payload
 from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
 from arctic_platform.integrations.harness.proxy import stream_chunks
-from arctic_platform.integrations.harness.tool_parser import parse_tool_calls
+from arctic_platform.integrations.harness.tool_parser import QWEN
+from arctic_platform.integrations.harness.tool_parser import TOOL_FORMATS
+from arctic_platform.integrations.harness.tool_parser import find_tool_format
 
 
 class _Tokenizer:
@@ -37,7 +41,7 @@ class _Tokenizer:
 
 
 def test_plain_text_has_no_tool_calls():
-    assert parse_tool_calls("just thinking out loud") == ("just thinking out loud", [])
+    assert QWEN.parse("just thinking out loud") == ("just thinking out loud", [])
 
 
 def test_qwen_xml_and_hermes_json_both_parse():
@@ -46,17 +50,113 @@ def test_qwen_xml_and_hermes_json_both_parse():
         "<parameter=security_risk>LOW</parameter></function></tool_call>"
     )
     hermes = '<tool_call>{"name": "terminal", "arguments": {"command": "rg foo"}}</tool_call>'
-    _, xml_calls = parse_tool_calls(xml)
-    _, hermes_calls = parse_tool_calls(hermes)
+    _, xml_calls = QWEN.parse(xml)
+    _, hermes_calls = QWEN.parse(hermes)
     assert json.loads(xml_calls[0]["function"]["arguments"])["command"] == "ls"
     assert json.loads(hermes_calls[0]["function"]["arguments"]) == dict(command="rg foo")
-    assert parse_tool_calls("<tool_call>{not json}</tool_call>")[1] == []
+    assert QWEN.parse("<tool_call>{not json}</tool_call>")[1] == []
 
 
 def test_json_list_parameter_stays_structured():
     text = '<tool_call><function=finish><parameter=locations>[{"file": "src/a.py"}]</parameter></function></tool_call>'
-    _, calls = parse_tool_calls(text)
+    _, calls = QWEN.parse(text)
     assert json.loads(calls[0]["function"]["arguments"])["locations"] == [dict(file="src/a.py")]
+
+
+def _tool(**types):
+    properties = {name: dict(type=kind) for name, kind in types.items()}
+    return dict(type="function", function=dict(name="write", parameters=dict(properties=properties)))
+
+
+def test_an_argument_is_read_as_its_schema_s_type():
+    text = (
+        "<tool_call>\n<function=write>\n<parameter=content>\n    [1, 2]\n\n</parameter>\n"
+        "<parameter=lines>\n5\n</parameter>\n</function>\n</tool_call>"
+    )
+    _, (call,) = QWEN.parse(text, [_tool(content="string", lines="integer")])
+    # A JSON file is still text, and its indentation and last newline are part of it.
+    assert json.loads(call["function"]["arguments"]) == dict(content="    [1, 2]\n", lines=5)
+
+
+# What each model's chat template renders for one reply with one call.
+_REPLIES = {
+    "qwen": (
+        "Hi.<tool_call>\n<function=write>\n<parameter=content>\na<b\n</parameter>\n<parameter=lines>\n5\n"
+        "</parameter>\n</function>\n</tool_call><|im_end|>"
+    ),
+    "glm": (
+        "Hi.<tool_call>write<arg_key>content</arg_key><arg_value>a<b</arg_value><arg_key>lines</arg_key>"
+        "<arg_value>5</arg_value></tool_call>"
+    ),
+    "deepseek": (
+        'Hi.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="write">\n<｜DSML｜ parameter name="content" string="true">a<b'
+        '</｜DSML｜ parameter>\n<｜DSML｜ parameter name="lines" string="false">5</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+    ),
+    "gemma": (
+        "<|channel>thought\nHm.<channel|>Hi."
+        '<|tool_call>call:write{content:<|"|>a<b<|"|>,lines:5}<tool_call|><|tool_response>'
+    ),
+    "inkling": (
+        "<|content_thinking|>Hm.<|end_message|><|message_model|><|content_text|>Hi.<|end_message|><|message_model|>write"
+        '<|content_invoke_tool_json|>{"name":"write","args":{"content":"a<b","lines":5}}<|end_message|>'
+    ),
+    "gpt-oss": (
+        "<|channel|>analysis<|message|>Hm.<|end|><|start|>assistant<|channel|>commentary<|message|>Hi.<|end|>"
+        "<|start|>assistant<|channel|>commentary to=functions.write <|constrain|>json<|message|>"
+        '{"content":"a<b","lines":5}<|call|>'
+    ),
+}
+
+
+@pytest.mark.parametrize("tool_format", TOOL_FORMATS, ids=lambda tool_format: tool_format.name)
+def test_every_format_reads_its_model_s_calls_and_hides_its_markup(tool_format):
+    tools = [_tool(content="string", lines="integer")]
+    content, (call,) = tool_format.parse(_REPLIES[tool_format.name], tools)
+    assert content == "Hi."
+    assert call["function"]["name"] == "write"
+    assert json.loads(call["function"]["arguments"]) == dict(content="a<b", lines=5)
+
+
+class _TemplateTokenizer:
+    """Renders a call as ``render`` does; ``special`` strings disappear when special tokens are skipped."""
+
+    chat_template = "yes"
+
+    def __init__(self, render, special=()):
+        self.render, self.special = render, special
+
+    def apply_chat_template(self, messages, tools=None, tokenize=False, **kwargs):
+        user, assistant = messages
+        function = assistant["tool_calls"][0]["function"]
+        return user["content"] + self.render(function["name"], function["arguments"])
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(char) for char in text]
+
+    def decode(self, token_ids, skip_special_tokens):
+        text = "".join(chr(token) for token in token_ids)
+        for token in self.special if skip_special_tokens else ():
+            text = text.replace(token, "")
+        return text
+
+
+def test_the_format_is_the_one_that_reads_back_the_template_s_own_call():
+    def hermes(name, arguments):
+        return "<tool_call>" + json.dumps(dict(name=name, arguments=arguments)) + "</tool_call>"
+
+    def inkling(name, arguments):
+        call = json.dumps(dict(name=name, args=arguments))
+        return f"<|message_model|>{name}<|content_invoke_tool_json|>{call}<|end_message|>"
+
+    plain = find_tool_format(_TemplateTokenizer(hermes))
+    assert (plain.name, plain.special_tokens) == ("qwen", False)
+    # Qwen4 marks calls with special tokens, which decoding must then keep.
+    marked = find_tool_format(_TemplateTokenizer(hermes, special=("<tool_call>", "</tool_call>")))
+    assert (marked.name, marked.special_tokens) == ("qwen", True)
+    assert find_tool_format(_TemplateTokenizer(inkling)).name == "inkling"
+    with pytest.raises(ValueError, match="can't read: 'run_probe"):
+        find_tool_format(_TemplateTokenizer(lambda name, arguments: f"{name}({arguments})"))
 
 
 class _ChatTokenizer(_Tokenizer):
@@ -209,21 +309,16 @@ def test_reward_means_follow_the_keys_the_harness_returns():
     assert means == {"reward/passed": 0.5}
 
 
-def test_each_rollout_gets_its_own_url_and_parser():
-    def parser(text: str):
-        return f"parsed:{text}", []
-
+def test_each_rollout_gets_its_own_url():
     proxy = ChatCompletionsProxy(
         generate_fn=None,
         tokenizer=None,
         model_name="m",
         max_model_len=8,
         default_max_tokens=4,
-        parse_tool_calls=parser,
     )
     proxy.base_url = "http://127.0.0.1:9"
     assert proxy.url_for("step1-train-0") == "http://127.0.0.1:9/r/step1-train-0/v1"
-    assert proxy._parse_tool_calls("ls") == ("parsed:ls", [])
 
 
 def test_the_trainers_turn_budget_caps_what_the_agent_asks_for():

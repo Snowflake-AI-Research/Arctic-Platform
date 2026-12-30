@@ -81,6 +81,8 @@ from arctic_platform.integrations.harness.episodes import sequence_from_chain
 from arctic_platform.integrations.harness.episodes import split_chains
 from arctic_platform.integrations.harness.generator import Grade
 from arctic_platform.integrations.harness.proxy import ChatCompletionsProxy
+from arctic_platform.integrations.harness.tool_parser import ToolFormat
+from arctic_platform.integrations.harness.tool_parser import find_tool_format
 
 logger = logging.getLogger(__name__)
 
@@ -121,10 +123,10 @@ class HubTrainingConfig(BaseModel):
     # the rest of the held-out set stays the same.
     exclude_tasks: list[str] = []
 
-    # The Hub agent, which must call the OpenAI Chat Completions API, and the Hub organization billed (default: your
-    # personal workspace).
+    # The Hub agent, and the Hub organization billed (default: your personal workspace).
     harbor_agent: str = "pi"
     harbor_organization: str | None = None
+    # Ignored for agents that have no turn limit, such as codex.
     max_turns: int = Field(10, ge=1)
     # Scales each task's agent timeout, which is usually set for a fast API model.
     agent_timeout_multiplier: float = Field(2.0, gt=0)
@@ -172,6 +174,11 @@ class HubTrainingConfig(BaseModel):
         targets = self.lora_target_modules
         names_modules = targets != "all-linear" and _MODULE_NAMES.fullmatch(targets)
         return self.lora_rank, targets.split(",") if names_modules else targets
+
+    @property
+    def template_kwargs(self) -> dict[str, Any]:
+        """What the model's chat template is rendered with."""
+        return dict(enable_thinking=self.enable_thinking)
 
     @model_validator(mode="after")
     def _refuse_what_would_fail_on_the_gpus(self) -> HubTrainingConfig:
@@ -629,6 +636,8 @@ class Plan:
     eval_tasks: list[Task]
     hub: str
     cortex: str
+    tokenizer: Any
+    tool_format: ToolFormat
 
     def summary(self, config: HubTrainingConfig) -> dict[str, Any]:
         return dict(
@@ -642,7 +651,15 @@ class Plan:
 
 
 def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan:
-    """Check the dataset, the Hub agent and secrets, and the Cortex connection. Raises ValueError if any fails."""
+    """Check the model's chat format, the dataset, the Hub agent and secrets, and the Cortex connection.
+
+    Raises ValueError if any fails.
+    """
+    tokenizer = load_tokenizer(config.model_name)
+    try:
+        tool_format = find_tool_format(tokenizer, config.template_kwargs)
+    except ValueError as exc:
+        raise ValueError(f"can't run agents on {config.model_name}: {exc}") from None
     settings = HubSettings(
         model_name=config.model_name,
         organization=config.harbor_organization,
@@ -650,6 +667,7 @@ def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan
         max_turns=config.max_turns,
         agent_timeout_multiplier=config.agent_timeout_multiplier,
         max_concurrent_rollouts=config.max_concurrent_rollouts,
+        context_window=config.max_seq_len,
     )
     try:
         tasks = asyncio.run(dataset_tasks(dataset))
@@ -661,7 +679,8 @@ def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan
         hub = asyncio.run(preflight(settings, train_tasks + eval_tasks, config.group_size))
     except HubError as exc:
         raise ValueError(str(exc)) from None
-    return Plan(dataset, settings, train_tasks, eval_tasks, hub, check_cortex(backend, config))
+    cortex = check_cortex(backend, config)
+    return Plan(dataset, settings, train_tasks, eval_tasks, hub, cortex, tokenizer, tool_format)
 
 
 def run(
@@ -728,13 +747,36 @@ def run(
         log_file.close()
 
 
+def load_tokenizer(model_name: str) -> Any:
+    """``model_name``'s tokenizer, with a chat template. Raises ValueError if the model has none to load."""
+    # Imported late: it takes seconds, and a mistake in the settings should be reported at once.
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import GatedRepoError
+    from transformers import AutoTokenizer
+
+    problem = "it has no chat template"
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        if tokenizer.chat_template:
+            return tokenizer
+    except Exception as exc:  # noqa: BLE001 - transformers raises many kinds, and the fallback may still load
+        gated = isinstance(exc, GatedRepoError) or "gated repo" in str(exc)
+        if gated:
+            raise ValueError(
+                f"{model_name} is gated on Hugging Face: accept its terms there and set HF_TOKEN"
+            ) from None
+        problem = str(exc).splitlines()[0]
+    # Qwen4 renders prompts with its own code, and publishes the same tokenizer and template in standard form here.
+    folder = Path(snapshot_download(model_name, allow_patterns=["tokenizer-compat/*"])) / "tokenizer-compat"
+    if not folder.is_dir():
+        raise ValueError(f"cannot load the tokenizer of {model_name}: {problem}")
+    return AutoTokenizer.from_pretrained(folder)
+
+
 def _train_on_cortex(
     config: HubTrainingConfig, backend: CortexConfig, plan: Plan, run_dir: Path, job: dict[str, Any] | None
 ) -> dict[str, float]:
-    # Imported late: it takes seconds, and a mistake in the settings should be reported at once.
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+    tokenizer = plan.tokenizer
     with running_client(build_client_config(config, backend, job), ArcticRLClient) as client:
         (run_dir / "cortex_job").write_text(client.transport.job_id, encoding="utf-8")
         if config.start_from is not None:
@@ -758,7 +800,8 @@ def _train_on_cortex(
             model_name=config.model_name,
             max_model_len=config.max_seq_len,
             default_max_tokens=config.max_tokens,
-            template_kwargs=dict(enable_thinking=config.enable_thinking),
+            template_kwargs=config.template_kwargs,
+            tool_format=plan.tool_format,
         )
         proxy.start()
         runner = HubRunner(proxy, plan.settings)
