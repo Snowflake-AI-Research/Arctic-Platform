@@ -39,7 +39,8 @@ from arctic_platform.integrations.harness.episodes import Session
 from arctic_platform.integrations.harness.episodes import normalize_messages
 from arctic_platform.integrations.harness.episodes import plan_prompt
 from arctic_platform.integrations.harness.episodes import remember
-from arctic_platform.integrations.harness.tool_parser import parse_tool_calls as _parse_tool_calls
+from arctic_platform.integrations.harness.tool_parser import QWEN
+from arctic_platform.integrations.harness.tool_parser import ToolFormat
 
 GenerateFn = Callable[[list[int], dict[str, Any], str | None], Awaitable[dict[str, Any]]]
 
@@ -84,7 +85,7 @@ class ChatCompletionsProxy:
         default_max_tokens: int,
         host: str = "127.0.0.1",
         port: int = 0,
-        parse_tool_calls: Callable[[str], tuple[str | None, list[dict[str, Any]]]] | None = None,
+        tool_format: ToolFormat = QWEN,
         template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self._generate_fn = generate_fn
@@ -94,7 +95,7 @@ class ChatCompletionsProxy:
         self._model_name = model_name
         self._max_model_len = max_model_len
         self._default_max_tokens = default_max_tokens
-        self._parse_tool_calls = parse_tool_calls if parse_tool_calls is not None else _parse_tool_calls
+        self._tool_format = tool_format
         self._host = host
         self._port = port
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -275,9 +276,11 @@ class ChatCompletionsProxy:
                 return _error(500, f"Cortex generate failed: {exc}")
 
             response_ids = [int(token) for token in result.get("token_ids") or []]
-            text = self._tokenizer.decode(response_ids, skip_special_tokens=True)
-            tools_offered = bool(body.get("tools")) and body.get("tool_choice") != "none"
-            content, tool_calls = self._parse_tool_calls(text) if tools_offered else (text, [])
+            text = self._tool_format.decode(self._tokenizer, response_ids)
+            if body.get("tools") and body.get("tool_choice") != "none":
+                content, tool_calls = self._tool_format.parse(text, body["tools"])
+            else:
+                content, tool_calls = self._tool_format.text(text), []
             assistant_message = dict(role="assistant", content=content, tool_calls=tool_calls)
             with self._mu:
                 remember(
