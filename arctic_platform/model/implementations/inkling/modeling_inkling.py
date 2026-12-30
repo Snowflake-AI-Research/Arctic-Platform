@@ -252,17 +252,26 @@ class InklingForCausalLMPrimeRL(InklingForCausalLM, PreTrainedModelPrimeRL):
             temperature = slice_temperature_for_logits_to_keep(temperature, columns)
             if group_token_ids is not None:
                 group_token_ids = group_token_ids[:, columns]
+        from arctic_platform.model.implementations.gpu.lm_head import extract_lm_head_lora_terms
+
         vocab = self.config.unpadded_vocab_size or self.vocab_size
+        base_weight, combined_bias, lora_terms = extract_lm_head_lora_terms(
+            self.lm_head,
+            hidden.reshape(-1, hidden.shape[-1]).contiguous(),
+            vocab_limit=vocab,
+        )
         logprobs = chunked_lm_head_logprobs(
             hidden,
-            self.lm_head.weight[:vocab],
+            base_weight,
             labels,
+            bias=combined_bias,
             token_chunk_size=chunk_size,
             vocab_chunk_size=8192,
             fp32_lm_head=self._inkling_fp32_lm_head,
             temperature=temperature if dss_compute_logprobs else None,
             action_masks=action_masks if dss_compute_logprobs else None,
             group_token_ids=group_token_ids if dss_compute_logprobs else None,
+            lora_terms=lora_terms,
         )
         if dss_compute_logprobs:
             if group_token_ids is not None:

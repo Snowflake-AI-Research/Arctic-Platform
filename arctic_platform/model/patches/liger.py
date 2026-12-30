@@ -26,12 +26,17 @@ from arctic_platform.model.patch import register_patch
 def apply_liger(model: nn.Module, ctx: LoaderContext) -> None:
     from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
 
+    from arctic_platform.model.patches.peft import peft_targets_lm_head
+
+    # Liger's fused linear cross-entropy reads ``self.lm_head.weight`` directly, bypassing any PEFT wrapper on
+    # ``lm_head``. Keep RMSNorm and SwiGLU fused, and fall back to standard lm_head forward when PEFT adapts it.
+    fused_lce = not peft_targets_lm_head(model, ctx.spec.patches.peft)
     # Let each architecture choose its rotary implementation. Qwen3.5's Liger
     # patcher rejects an explicit fused-rope request instead of falling back.
     _apply_liger_kernel_to_instance(
         model=model,
         cross_entropy=False,
-        fused_linear_cross_entropy=True,
+        fused_linear_cross_entropy=fused_lce,
         rms_norm=True,
         swiglu=True,
     )

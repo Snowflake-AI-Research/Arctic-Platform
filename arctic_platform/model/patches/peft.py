@@ -246,6 +246,26 @@ def _targets_outside(target_modules: Any, prefix: str) -> Any:
     return rf"(?!{re.escape(prefix)}(?:\.|$)){targets}"
 
 
+def peft_targets_lm_head(model: nn.Module, peft_config: dict[str, Any] | None) -> bool:
+    """Return whether ``peft_config`` will wrap ``model.lm_head`` with an adapter or ``modules_to_save``."""
+    if not peft_config or getattr(model, "lm_head", None) is None:
+        return False
+
+    import peft
+    from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
+    from peft.tuners.tuners_utils import check_target_module_exists
+
+    config_class = _resolve_peft_config_class(peft, peft_config)
+    supports_exclude = "exclude_modules" in {field.name for field in dataclasses.fields(config_class)}
+    resolved = exclude_vision_encoder(model, peft_config, supports_exclude_modules=supports_exclude)
+    config = _maybe_include_all_linear_layers(config_class(**resolved), model)
+    modules_to_save = getattr(config, "modules_to_save", None) or ()
+    if "lm_head" in modules_to_save:
+        return True
+    matched = check_target_module_exists(config, "lm_head")
+    return isinstance(matched, (bool, re.Match)) and bool(matched)
+
+
 def apply_peft(
     model: nn.Module,
     peft_config: dict[str, Any] | None,
