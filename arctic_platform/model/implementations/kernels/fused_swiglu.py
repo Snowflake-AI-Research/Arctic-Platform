@@ -29,7 +29,11 @@ _BLOCK = 2048
 def _clamp_bounds_are_inclusive() -> bool:
     # PyTorch builds differ at exact clamp bounds. Probe once on CPU, outside any
     # caller's inference/grad mode, and specialize both SwiGLU backward kernels.
-    with torch.inference_mode(False), torch.enable_grad():
+    # A checkpointed layer can be what first imports this module. Its hooks would
+    # answer the probe's backward by recomputing the layer, which imports this
+    # module again, half loaded; the probe's own hooks keep it out of the layer.
+    hooks = torch.autograd.graph.saved_tensors_hooks(lambda tensor: tensor, lambda tensor: tensor)
+    with torch.inference_mode(False), torch.enable_grad(), hooks:
         value = torch.tensor(1.0, device="cpu", dtype=torch.float32, requires_grad=True)
         (gradient,) = torch.autograd.grad(value.clamp(max=1.0), value)
     return bool(gradient.item())
