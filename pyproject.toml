@@ -221,6 +221,9 @@ inference = [
     "transformers==5.25.0",
     "uvicorn",
     "vllm==0.35.0",
+    # OmniInferenceWorker (inference/server/omni_worker.py) serves generation models through vLLM-Omni.
+    # Keep it on the release that matches the vLLM pin above.
+    "vllm-omni==0.35.0rc1",
     "xgrammar==0.2.9",
 ]
 

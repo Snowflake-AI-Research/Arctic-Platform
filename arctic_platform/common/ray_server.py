@@ -411,12 +411,16 @@ class ArcticRLRayServerState(ArcticRLServerState):
             if pool._config is not None:
                 raise ValueError("Sampling job already running")
             vllm_cfg = dict(job_config.vllm_config or {})
+            if colocate and vllm_cfg.get("engine") == "vllm_omni":
+                # OmniInferenceWorker has no sleep/wake_up, weight sync or generation freeze to share GPUs with.
+                raise ValueError("engine 'vllm_omni' does not support colocate; run sampling on its own GPUs")
             if colocate:
                 vllm_cfg["enable_sleep_mode"] = True
             model_cfg = build_model_config(
                 job_config.model_name, vllm_cfg, arctic_inference_config=job_config.arctic_inference_config
             )
-            tp = model_cfg.tensor_parallel_size
+            # GPUs per replica: tensor parallel for vLLM (as before); what the engine spans for vLLM-Omni.
+            tp = model_cfg.replica_gpus if model_cfg.engine == "vllm_omni" else model_cfg.tensor_parallel_size
             num_replicas = gpus // tp
             if colocate and placement:
                 per_replica_pgs, bundle_indices = placement.tp_layout(num_replicas, tp)
@@ -491,6 +495,8 @@ class ArcticRLRayServerState(ArcticRLServerState):
                 if pool._config is not None:
                     raise ValueError("Log-prob job already running")
                 lp_vllm_cfg = dict(job_config.vllm_config or {})
+                if lp_vllm_cfg.get("engine", "vllm") != "vllm":
+                    raise ValueError(f"log-prob jobs run on engine 'vllm', not {lp_vllm_cfg['engine']!r}")
                 if colocate:
                     lp_vllm_cfg["enable_sleep_mode"] = True
                 model_cfg = build_model_config(
