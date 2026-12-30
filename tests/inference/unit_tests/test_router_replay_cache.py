@@ -564,3 +564,16 @@ def test_all2all_legacy_duplicate_uses_lowest_rank_with_warning(caplog):
     assert missing == set()
     assert plan[0].sender_rank == 2
     assert "legacy duplicate ids use lowest-rank owner count=1" in caplog.text
+
+
+def test_tx_snapshot_preserves_lru_order(monkeypatch):
+    monkeypatch.setenv("ARCTIC_ROUTER_REPLAY_TX_EVICT_MIN_AGE_S", "0")
+    monkeypatch.setenv("ARCTIC_ROUTER_REPLAY_TX_LOW_WATERMARK_RATIO", "1")
+    one = _tensor(seq_len=1)
+    cache = RouterReplayCacheTX(device=torch.device("cpu"), max_bytes=8)
+    cache.put("first", one)
+    cache.put("second", one)
+    cache.get("first")
+    cache.snapshot()
+    cache.put("third", one)
+    assert set(cache.snapshot()) == {"first", "third"}
