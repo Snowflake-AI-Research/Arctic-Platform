@@ -1233,6 +1233,45 @@ def test_a_batch_where_every_rollout_errors_is_rerun_then_stops_the_run(
         assert len(list(saved.glob("*.error"))) + len(list(saved.glob("*.json"))) == 4
 
 
+def test_a_task_twice_in_one_step_saves_both_rows(tmp_path, monkeypatch):
+    from arctic_platform.integrations.harness.generator import Grade
+    from arctic_platform.integrations.harness.generator import HarnessGenerator
+
+    monkeypatch.setitem(
+        sys.modules,
+        "skyrl.train.generators.utils",
+        SimpleNamespace(get_rollout_metrics=lambda *args, **kwargs: {}),
+    )
+    adapter = SimpleNamespace(
+        submit=lambda request: request.routing_key,
+        get_status=lambda rollout_id: "completed",
+        collect_output=lambda rollout_id: {},
+    )
+    proxy = SimpleNamespace(
+        issue=lambda key: "k", url_for=lambda key: "http://x/v1", episodes=lambda key: [], drop=lambda key: None
+    )
+    generator = HarnessGenerator(
+        tokenizer=SimpleNamespace(eos_token_id=0),
+        proxy=proxy,
+        traj_dir=str(tmp_path),
+        adapter=adapter,
+        grader=lambda episodes, artifacts, request: Grade(reward=0.0, reward_detail=dict(reward=0.0)),
+    )
+    # SkyRL numbers dataset rows, so the same task in two rows has two instance ids.
+    trajectories = [
+        SimpleNamespace(repetition_id=rep, to_string=lambda row=row, rep=rep: f"{row}_{rep}")
+        for row in range(2)
+        for rep in range(2)
+    ]
+    batch = dict(
+        batch_metadata=SimpleNamespace(training_phase="train", global_step=1),
+        env_extras=[dict(instance_id="task")] * 4,
+        trajectory_ids=trajectories,
+    )
+    asyncio.run(generator.generate(batch))
+    assert len(list((tmp_path / "step_1" / "train").glob("task_*.json"))) == 4
+
+
 def test_file_editor_is_refused_because_it_bypasses_the_environment(monkeypatch):
     pytest.importorskip("openhands.sdk")
     from harbor_rl.agent import _build_openhands_tools
