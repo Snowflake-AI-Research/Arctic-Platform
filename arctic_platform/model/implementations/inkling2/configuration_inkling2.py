@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inkling2 text configuration, read from the checkpoint's ``text_config``."""
+"""Inkling2 text configuration, read from the checkpoint's ``text_config``, with its ``vision_config`` (a dict) when
+the vision tower trains too."""
 
 from __future__ import annotations
 
@@ -62,6 +63,8 @@ class Inkling2TextConfig(PretrainedConfig):
         final_norm_pre_affine=False,
         final_logit_softcapping=30.0,
         tie_word_embeddings=False,
+        vision_config=None,
+        image_token_id=200054,
         **kwargs,
     ):
         unsupported = {
@@ -109,4 +112,6 @@ class Inkling2TextConfig(PretrainedConfig):
         self.use_gate_bias = use_gate_bias
         self.use_value_norm_no_gamma = use_value_norm_no_gamma
         self.final_logit_softcapping = final_logit_softcapping
+        self.vision_config = dict(vision_config) if vision_config is not None else None
+        self.image_token_id = image_token_id
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)

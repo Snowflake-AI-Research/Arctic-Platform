@@ -22,6 +22,8 @@ LLM and is GPU-only; it is not run in this package's CPU CI.
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from arctic_platform.inference.vllm.patches import WorkerPatch
 
 
@@ -31,11 +33,12 @@ import pytest
 @pytest.fixture(autouse=True)
 def cpu_worker(monkeypatch):
     monkeypatch.setattr("torch.accelerator.synchronize", lambda: None)
-    monkeypatch.setattr("vllm.distributed.kv_transfer.has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr("torch.accelerator.get_memory_info", lambda: (100, 200))
+    monkeypatch.setattr("vllm.v1.worker.gpu_worker.has_kv_transfer_group", lambda: False)
 
 
 def _worker(*, enable_nccl_comm_suspend: bool, level2: bool = False):
-    model = SimpleNamespace(named_buffers=lambda: iter(()))
+    model = torch.nn.Module()
     worker = SimpleNamespace(
         sleep_mode_backend=MagicMock(),
         vllm_config=SimpleNamespace(
@@ -48,13 +51,14 @@ def _worker(*, enable_nccl_comm_suspend: bool, level2: bool = False):
     )
     if level2:
         worker._skip_drafter_param_snapshot = False
+    worker._orig_sleep = lambda level: WorkerPatch._orig_sleep(worker, level)
     return worker
 
 
 def test_sleep_suspends_backend_without_nccl_when_flag_off():
     worker = _worker(enable_nccl_comm_suspend=False)
     with patch(
-        "vllm.distributed.parallel_state.suspend_device_comms"
+        "vllm.v1.worker.gpu_worker.suspend_device_comms"
     ) as suspend_comms:
         WorkerPatch.sleep(worker, level=1)
 
@@ -65,7 +69,7 @@ def test_sleep_suspends_backend_without_nccl_when_flag_off():
 def test_sleep_suspends_device_comms_when_flag_on():
     worker = _worker(enable_nccl_comm_suspend=True)
     with patch(
-        "vllm.distributed.parallel_state.suspend_device_comms"
+        "vllm.v1.worker.gpu_worker.suspend_device_comms"
     ) as suspend_comms:
         WorkerPatch.sleep(worker, level=1)
 
@@ -80,3 +84,10 @@ def test_sleep_level2_still_routes_through_suspend_backend():
     worker.sleep_mode_backend.suspend.assert_called_once_with({10, 20})
     assert worker._sleep_level == 2
     assert worker._sleep_saved_drafter_state == {}
+
+
+def test_sleep_calls_upstream_loader_hook(monkeypatch):
+    loader = MagicMock()
+    monkeypatch.setattr("vllm.v1.worker.gpu_worker._bound_model_loader", lambda model_runner: loader)
+    WorkerPatch.sleep(_worker(enable_nccl_comm_suspend=False), level=1)
+    loader.on_sleep.assert_called_once_with(1)

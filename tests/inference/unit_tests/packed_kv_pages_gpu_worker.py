@@ -39,12 +39,10 @@ class CacheProbe:
         manager.run_fullgraph = run_graph
 
     def cache_probe(self):
-        from vllm.v1.kv_cache_interface import iter_layer_specs
-
         config = self.model_runner.kv_cache_config
         groups = []
         for group in config.kv_cache_groups:
-            specs = list(iter_layer_specs(group.kv_cache_spec))
+            specs = list(group.kv_cache_specs.values())
             groups.append({
                 "kind": type(specs[0]).__name__,
                 "layers": len(group.layer_names),

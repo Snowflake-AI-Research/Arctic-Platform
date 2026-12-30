@@ -125,7 +125,8 @@ async def test_late_death_does_not_quarantine_a_replacement():
     scheduler.update_worker_handle(0, _worker())
     scheduler.mark_worker_available(0)
     result = await asyncio.wait_for(future, timeout=1)
-    assert result["text"] == "p" and result["replica_id"] in (0, 1)
+    assert result["text"] == "p"
+    assert result["replica_id"] in (0, 1)
     assert scheduler.is_worker_available(0)
 
 

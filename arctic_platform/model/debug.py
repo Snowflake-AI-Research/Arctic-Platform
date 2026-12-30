@@ -18,6 +18,7 @@ from arctic_platform.model.implementations.debug.config import gradient_norms_pe
 from arctic_platform.model.implementations.debug.config import gradient_sample_max_numel
 from arctic_platform.model.implementations.debug.config import router_tokens_per_expert
 from arctic_platform.model.implementations.debug.config import training_debug_config
+from arctic_platform.model.implementations.debug.config import weight_sync_trace_enabled
 from arctic_platform.model.implementations.debug.config import without_training_debug_options
 from arctic_platform.model.implementations.debug.determinism import CHECKPOINT_PRESERVE_RNG_STATE
 from arctic_platform.model.implementations.debug.determinism import CUBLAS_WORKSPACE
@@ -82,6 +83,7 @@ __all__ = [
     "resolve_seed",
     "router_tokens_per_expert",
     "training_debug_config",
+    "weight_sync_trace_enabled",
     "withdraw_unsupported_flash_attention_determinism",
     "without_training_debug_options",
 ]

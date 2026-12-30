@@ -37,7 +37,7 @@ def capture_prediction_weights(model, source_path: Path) -> None:
     config = getattr(model, "config", None)
     text = getattr(config, "text_config", config)
     family = getattr(text, "model_type", None)
-    if family in ("qwen3_5_moe_text", "qwen4_exp_text"):
+    if family in ("qwen3_5_moe_text", "qwen4_exp_text", "qwen4_moe_text"):
         from arctic_platform.model.implementations.qwen35.mtp_weights import capture_mtp_weights
 
         capture_mtp_weights(model, source_path)

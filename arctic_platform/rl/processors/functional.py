@@ -32,6 +32,8 @@ import torch.distributed as dist
 import torch.distributed.nn.functional as dist_autograd
 from deepspeed.utils import groups
 
+from arctic_platform.common.packing.layout import require_no_prefix_sharing
+
 _GLOBAL_LOSS_SCALE_KEYS = ("dp_size", "batch_num_tokens", "global_batch_size")
 
 
@@ -118,6 +120,11 @@ def _packed_per_sequence_sums(
             "cu_seqlens must be a 1-D integer tensor with at least two boundary entries, "
             f"got shape {tuple(cu_seqlens.shape)} dtype {cu_seqlens.dtype}."
         )
+    require_no_prefix_sharing(
+        "per-sequence sums over packed tokens",
+        "they reduce over the caller's cu_seqlens segments, which under a layout are attention segments, not loss "
+        "rows, and nothing yet ties a caller's cu_seqlens to them",
+    )
     device = values[0].device
     cu_seqlens = cu_seqlens.to(device)
     if int(cu_seqlens[0].item()) != 0:
@@ -312,6 +319,8 @@ def agg_loss(
     DeepSpeed's DP gradient averaging. Under sequence parallelism, packed
     segment boundaries must cover each token window with one segment per row.
     """
+    if loss_agg_mode != "token-mean":
+        require_no_prefix_sharing(f"loss_agg_mode={loss_agg_mode!r}", "only 'token-mean' is supported")
     _validate_loss_denominators(batch_num_tokens, global_batch_size)
     if loss_scale_factor is not None and (
         isinstance(loss_scale_factor, bool) or not isinstance(loss_scale_factor, Integral) or loss_scale_factor < 1
@@ -907,6 +916,7 @@ RATIO_MASK_CONFIG_KEYS = frozenset(
         "ratio_mask_bounds_neg",
         "prob_diff_mask_max_pos",
         "prob_diff_mask_max_neg",
+        "prob_fall_mask_max",
         "seq_mask_stat",
         "seq_mask_bounds_pos",
         "seq_mask_bounds_neg",
@@ -963,6 +973,7 @@ class RatioMasks:
     ratio_bounds_neg: tuple[float, float] | None = None
     prob_diff_max_pos: float | None = None
     prob_diff_max_neg: float | None = None
+    prob_fall_max: float | None = None
     seq_stat: str = "mean_log_ratio"
     seq_bounds_pos: tuple[float, float] | None = None
     seq_bounds_neg: tuple[float, float] | None = None
@@ -991,6 +1002,7 @@ class RatioMasks:
             ratio_bounds_neg=_config_bounds(config, "ratio_mask_bounds_neg", nonnegative=True),
             prob_diff_max_pos=_config_nonnegative(config, "prob_diff_mask_max_pos"),
             prob_diff_max_neg=_config_nonnegative(config, "prob_diff_mask_max_neg"),
+            prob_fall_max=_config_nonnegative(config, "prob_fall_mask_max"),
             seq_stat=seq_stat,
             seq_bounds_pos=seq_bounds_pos,
             seq_bounds_neg=seq_bounds_neg,
@@ -1014,6 +1026,7 @@ class RatioMasks:
         for name, value in (
             ("prob_diff_mask_max_pos", self.prob_diff_max_pos),
             ("prob_diff_mask_max_neg", self.prob_diff_max_neg),
+            ("prob_fall_mask_max", self.prob_fall_max),
             ("ratio_m2_threshold", self.m2_threshold),
         ):
             if value is not None:
@@ -1050,6 +1063,8 @@ def _ratio_mask_keep(
         ):
             if limit is not None:
                 drops[f"prob_diff_mask_{sign}_drop"] = sides[sign] & (gap > limit)
+    if masks.prob_fall_max is not None:
+        drops["prob_fall_mask_drop"] = loss_mask & (old_logprobs.exp() - logprobs.detach().exp() > masks.prob_fall_max)
     values = [log_ratio, sides["pos"].float(), sides["neg"].float()]
     if masks.seq_stat == "mean_k3":
         values.append(log_ratio.expm1() - log_ratio)

@@ -103,6 +103,7 @@ def dense_model_spec(
             tiled_mlp=tiled_mlp,
             lm_head=lm_head,
             peft=training_options.get("peft_config"),
+            freeze_moe_router=training_options.get("freeze_moe_router") or False,
             **({"zorro_train": zorro_train} if zorro_train is not None else {}),
         ),
         **({"loader_options": loader_options} if loader_options else {}),
@@ -124,7 +125,8 @@ def ds_worker_dense_model_spec(
     ``enable_gradient_checkpointing`` and defaults on, Liger is either
     ``model_provider="liger"`` or ``use_liger``, ``fp32_parity`` and
     ``fp32_residual`` are loader options, and ``zorro_train_enable`` selects the
-    ZoRRo Train keys.
+    ZoRRo Train keys. ``model_options.moe.freeze_router`` folds into
+    ``freeze_moe_router``, as on the expert-parallel path, and the two must agree.
     """
     cfg = ds_worker_config or {}
     attn_implementation = cfg.get("attn_implementation")
@@ -132,6 +134,11 @@ def ds_worker_dense_model_spec(
         raise ValueError("ds_worker_config requires attn_implementation")
     training_options = {key: value for key, value in cfg.items() if key not in _LOADER_OPTION_KEYS_IN_TRAINING}
     training_options["activation_checkpointing"] = cfg.get("enable_gradient_checkpointing", True)
+    freeze_router = ((cfg.get("model_options") or {}).get("moe") or {}).get("freeze_router")
+    if freeze_router is not None:
+        if "freeze_moe_router" in cfg and cfg["freeze_moe_router"] != freeze_router:
+            raise ValueError("conflicting model_options.moe.freeze_router and freeze_moe_router")
+        training_options["freeze_moe_router"] = freeze_router
     zorro_train = None
     if cfg.get("zorro_train_enable", False):
         # The ZoRRo Train attention patcher handles eager and flash attention only.

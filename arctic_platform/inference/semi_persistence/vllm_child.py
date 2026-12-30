@@ -2485,6 +2485,34 @@ def _process_group_holders(limit=12):
     return found
 
 
+# vLLM functools caches keyed on a process group or GroupCoordinator. An entry
+# keeps the group, and across nodes its TCPStore sockets, alive past the
+# teardown, and ``_process_group_holders`` cannot see it: the cache key is a
+# tuple of untracked pybind objects, which the GC stops tracking.
+_VLLM_GROUP_CACHES = (
+    ("vllm.distributed.device_communicators.nvlink_fabric",
+     "get_symmetric_memory_topology"),
+    ("vllm.v1.attention.ops.cp_common", "_symm_mem_spans_group"),
+)
+
+
+def _clear_vllm_group_caches():
+    """Empty vLLM's per-group caches so the torn-down groups can be freed.
+
+    Only modules already imported are touched: one that was never imported has
+    no entries, and importing it here would run its NVML setup into the image.
+    Returns the names of the caches cleared.
+    """
+    cleared = []
+    for module, name in _VLLM_GROUP_CACHES:
+        clear = getattr(getattr(sys.modules.get(module), name, None),
+                        "cache_clear", None)
+        if clear is not None:
+            clear()
+            cleared.append(name)
+    return cleared
+
+
 def _destroy_nccl(worker):
     """Tear down NCCL process groups before checkpoint.  No-op at TP1.
 
@@ -2630,7 +2658,10 @@ def _destroy_nccl(worker):
         # rather than a failure to report.
         pass
     _clear_fd_backed_nccl_env()
+    _cleared_caches = _clear_vllm_group_caches()
     if _multinode:
+        print(f"[semip-exp] rank {getattr(worker, 'rank', '?')} cleared vLLM "
+              f"group caches: {_cleared_caches}", flush=True)
         import gc
         gc.collect()
         _port = int(getattr(worker.vllm_config.parallel_config,

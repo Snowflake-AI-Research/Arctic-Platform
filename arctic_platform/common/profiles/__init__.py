@@ -35,6 +35,7 @@ from arctic_platform.common.profiles import glm_moe_dsa
 from arctic_platform.common.profiles import huggingface
 from arctic_platform.common.profiles import inkling
 from arctic_platform.common.profiles import inkling2
+from arctic_platform.common.profiles import pi05
 from arctic_platform.common.profiles import qwen3_5_moe
 from arctic_platform.common.profiles import qwen4_exp
 
@@ -50,6 +51,7 @@ _PROFILE_MODULES = (
     deepseek_v4,
     deepseek_v41,
     dflash2,
+    pi05,
     cosmos3_generator,
 )
 

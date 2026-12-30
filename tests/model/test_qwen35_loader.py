@@ -360,7 +360,7 @@ def test_preserved_sidecar_releases_tensor_before_reading_next(monkeypatch):
     assert all(reference() is None for reference in references)
 
 
-@pytest.mark.parametrize("family", ["generic", "qwen35", "qwen38"])
+@pytest.mark.parametrize("family", ["generic", "qwen35", "qwen38", "qwen4"])
 def test_configured_mtp_is_exported_by_each_qwen_adapter(tmp_path, monkeypatch, family):
     import torch
     from safetensors.torch import save_file
@@ -371,7 +371,7 @@ def test_configured_mtp_is_exported_by_each_qwen_adapter(tmp_path, monkeypatch, 
 
     model = _mtp_export_model()
     if family != "qwen35":
-        model.config.text_config.model_type = "qwen4_exp_text"
+        model.config.text_config.model_type = "qwen4_moe_text" if family == "qwen4" else "qwen4_exp_text"
     payload = {
         name: torch.tensor([index], dtype=torch.bfloat16)
         for index, name in enumerate(sorted(mtp_weights._configured_names(model)))
@@ -723,7 +723,13 @@ def test_missing_prediction_weights_warn_at_capture_without_concealing_incomplet
 
 @pytest.mark.parametrize(
     "model_type,expected",
-    [("qwen3_5_moe_text", "qwen"), ("qwen4_exp_text", "qwen"), ("glm5_next_text", "glm"), ("qwen3_moe", None)],
+    [
+        ("qwen3_5_moe_text", "qwen"),
+        ("qwen4_exp_text", "qwen"),
+        ("qwen4_moe_text", "qwen"),
+        ("glm5_next_text", "glm"),
+        ("qwen3_moe", None),
+    ],
 )
 def test_prediction_capture_dispatches_only_to_matching_family(tmp_path, monkeypatch, model_type, expected):
     from types import SimpleNamespace

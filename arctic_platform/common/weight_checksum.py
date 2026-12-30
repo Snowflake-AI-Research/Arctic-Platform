@@ -26,8 +26,12 @@ The sampler imports this module, so it must not pull in DeepSpeed or Ray.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
+from collections.abc import Iterator
 
 import torch
+
+from arctic_platform.common.weight_sync_validation import checksums_close
 
 # Both sides square bit-identical tensors with ``tensor_l2_sq``, so every per-element square is identical. Only the
 # order of the float64 additions can differ (GPU reduction trees, Python sums over chunks / params). Summing n
@@ -50,10 +54,43 @@ def tensor_l2_sq(value: torch.Tensor, chunk_numel: int = 1 << 20) -> torch.Tenso
     return total
 
 
+def stage_weight_and_checksum(tensor: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stage once on the sender device and checksum with bounded FP64 scratch."""
+    staged = tensor.detach().contiguous().to(device)
+    return staged, tensor_l2_sq(staged)
+
+
+class WeightSyncChecksum:
+    """Measure weights as a transport consumes them, with optional per-parameter values.
+
+    The total and per-parameter values describe the weights consumed so far.
+    """
+
+    def __init__(self, device: torch.device, *, collect_per_parameter: bool = False):
+        self.total = torch.zeros((), dtype=torch.float64, device=device)
+        self.collect_per_parameter = collect_per_parameter
+        self._names: list[str] = []
+        self._values: list[torch.Tensor] = []
+
+    def measure(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, tensor in weights:
+            tensor, value = stage_weight_and_checksum(tensor, self.total.device)
+            self.total.add_(value)
+            if self.collect_per_parameter:
+                self._names.append(name)
+                self._values.append(value)
+            yield name, tensor
+            del tensor
+
+    def parameter_l2_sq(self) -> dict[str, float] | None:
+        if not self.collect_per_parameter:
+            return None
+        values = torch.stack(self._values).tolist() if self._values else []
+        return dict(zip(self._names, values))
+
+
 def _checksums_agree(left: float, right: float, rtol: float) -> bool:
-    if not math.isfinite(left) or not math.isfinite(right):
-        return False
-    return math.isclose(left, right, rel_tol=rtol, abs_tol=0.0)
+    return checksums_close(left, right, rel_tol=rtol, abs_tol=0.0)
 
 
 def compare_weight_checksums(
