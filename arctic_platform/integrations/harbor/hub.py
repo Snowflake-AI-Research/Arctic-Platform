@@ -663,6 +663,7 @@ class HubRollout:
     error: str | None = None
     links: dict[str, str] = field(default_factory=dict)
     messages: list[dict[str, Any]] = field(default_factory=list)
+    tools: list[dict[str, Any]] = field(default_factory=list)
     # Its verifier did score it, but on several counts without saying which is the reward.
     reward_unnamed: bool = False
 
@@ -787,20 +788,20 @@ class HubRunner:
         self._finished.add(rollout_id)
         self._keys.pop(rollout_id, None)
         episodes = self._proxy.episodes(rollout_id)
-        messages = self._proxy.messages(rollout_id)
+        seen = dict(messages=self._proxy.messages(rollout_id), tools=self._proxy.tools(rollout_id))
         self._proxy.drop(rollout_id)
         links = dict(hub_job_id=job_id, hub_rollout_id=rollout_id, hub_url=job_url(job_id))
         rewards = {k: float(v) for k, v in (row.get("rewards") or {}).items() if isinstance(v, (int, float))}
         reward = trial_reward(rewards)
         if row.get("state") == "finished" and reward is not None:
-            return HubRollout(episodes, reward, rewards, links=links, messages=messages)
+            return HubRollout(episodes, reward, rewards, links=links, **seen)
         unnamed = len(rewards) > 1 and "reward" not in rewards
         if unnamed:
             cause = f"its verifier reported {', '.join(sorted(rewards))} and none is named reward"
         else:
             cause = str(row.get("error_type") or row.get("state"))
         error = f"Hub rollout {rollout_id} ended without a reward ({cause}). See {links['hub_url']}"
-        return HubRollout(episodes, None, error=error, links=links, messages=messages, reward_unnamed=unnamed)
+        return HubRollout(episodes, None, error=error, links=links, reward_unnamed=unnamed, **seen)
 
     async def _run_job(self, group: HubGroup, n: int, name: str) -> list[HubRollout]:
         if self._connector is None or self._connector.done():
@@ -931,7 +932,9 @@ def save_rollout(directory: Path, stem: str, instance_id: str, rollout: HubRollo
     if rollout.reward is not None:
         # What Hub scored, rather than the group mean a masked rollout carries.
         grade = Grade(rollout.reward, dict(rollout.reward_detail), grade.exhausted)
-    payload = trajectory_payload(instance_id, grade, dict(rollout.links, messages=rollout.messages))
+    payload = trajectory_payload(
+        instance_id, grade, dict(rollout.links, messages=rollout.messages, tools=rollout.tools)
+    )
     (directory / f"{stem}.json").write_text(json.dumps(payload, default=str), encoding="utf-8")
 
 

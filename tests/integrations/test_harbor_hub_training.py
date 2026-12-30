@@ -225,8 +225,7 @@ def test_held_out_tasks_are_never_trained_on_and_the_split_is_repeatable():
     assert len(eval_tasks) == 3 and not set(train_tasks) & set(eval_tasks)
     assert sorted(train_tasks + eval_tasks) == sorted(tasks)
     assert train.split_tasks(tasks, 3) == (train_tasks, eval_tasks)
-    with pytest.raises(ValueError, match="leaves none"):
-        train.split_tasks(tasks, 10)
+    assert train.split_tasks(tasks, 10)[0] == []
 
 
 def test_batches_cover_every_task_before_repeating_one():
@@ -245,6 +244,8 @@ def test_batches_cover_every_task_before_repeating_one():
         (dict(groups_per_batch=64), "128 MiB"),
         (dict(num_eval_tasks=8, eval_dataset="org/other"), "not both"),
         (dict(max_steps=0), "only evaluates"),
+        (dict(training_gpus=0), "training_gpus=0 can only evaluate"),
+        (dict(max_steps=0, num_eval_tasks=8, imitate="run"), "nothing to imitate for"),
         (dict(learning_rat=1e-5), "learning_rat: not a setting; did you mean learning_rate?"),
         (dict(start_from=dict(job="j")), "start_from"),
     ],
@@ -254,6 +255,10 @@ def test_settings_that_would_fail_after_provisioning_are_refused(tmp_path, setti
     path.write_text(json.dumps(settings))
     with pytest.raises(ValueError, match=message):
         train.load_config(path)
+
+
+def test_a_run_that_only_evaluates_has_no_training_response_to_fit():
+    assert train.HubTrainingConfig(max_steps=0, num_eval_tasks=8, max_seq_len=131072).max_seq_len == 131072
 
 
 def test_an_empty_config_keeps_every_default(tmp_path):
@@ -272,8 +277,57 @@ def test_excluded_tasks_leave_the_rest_of_the_held_out_set_alone():
     # By org/name or by name alone.
     assert train.without(eval_tasks, [dropped]) == eval_tasks[1:]
     assert train.without(eval_tasks, [dropped.split("/")[1]]) == eval_tasks[1:]
+
+
+@pytest.fixture
+def datasets(monkeypatch):
+    listed = {
+        "org/a": [(f"org/a{i}", "") for i in range(10)],
+        "org/b": [("org/a0", "")] + [(f"org/b{i}", "") for i in range(4)],
+    }
+
+    async def dataset_tasks(name):
+        return listed[name]
+
+    monkeypatch.setattr(train, "dataset_tasks", dataset_tasks)
+    return listed
+
+
+def _names(tasks):
+    return {name for name, _ in tasks}
+
+
+def test_several_datasets_hold_out_tasks_of_each_and_share_none(datasets):
+    split = train.dataset_split("org/a,org/b", train.HubTrainingConfig(num_eval_tasks=2))
+    assert [(len(part["train"]), len(part["eval"])) for part in split.values()] == [(8, 2), (2, 2)]
+    everything = [name for part in split.values() for tasks in part.values() for name, _ in tasks]
+    assert len(everything) == len(set(everything)) == 14
+    # Each dataset holds out what it would alone.
+    alone = train.dataset_split("org/a", train.HubTrainingConfig(num_eval_tasks=2))
+    assert split["org/a"] == alone["org/a"]
+
+
+def test_a_task_is_excluded_from_whichever_part_has_it(datasets):
+    config = train.HubTrainingConfig(num_eval_tasks=2, exclude_tasks=["org/a3", "a5"])
+    part = train.dataset_split("org/a", config)["org/a"]
+    assert not {"org/a3", "org/a5"} & (_names(part["train"]) | _names(part["eval"]))
     with pytest.raises(ValueError, match="doesn't have: org/nope"):
-        train.without(tasks, ["org/nope"])
+        train.dataset_split("org/a", train.HubTrainingConfig(exclude_tasks=["org/nope"]))
+
+
+def test_a_screened_run_trains_on_the_tasks_solved_only_sometimes(tmp_path, datasets):
+    scores = {"org/a0": [0.0, 1.0], "org/a1": [1.0, 1.0], "org/a2": [0.0, 0.0], "org/a3": [0.0, 1.0, 0.5]}
+    group = [[_graded(score, [])[0] for score in task_scores] for task_scores in scores.values()]
+    for index, (task, rollouts) in enumerate(zip(scores, group)):
+        for repetition, rollout in enumerate(rollouts):
+            stem = f"{task.split('/')[1]}_{index}_{repetition}"
+            train.save_rollout(tmp_path / "trajectories/step_0/eval", stem, task, rollout, Grade(rollout.reward, {}))
+    kept = train.solved_sometimes(datasets["org/a"], str(tmp_path))
+    assert _names(kept) == {"org/a0", "org/a3"}
+    with pytest.raises(ValueError, match="only some of the time"):
+        train.solved_sometimes(datasets["org/b"][1:], str(tmp_path))
+    with pytest.raises(ValueError, match="screened_by: .*no graded evaluation"):
+        train.solved_sometimes(datasets["org/a"], str(tmp_path / "nope"))
 
 
 def test_a_run_directory_starts_the_next_run_from_its_last_checkpoint(tmp_path):
@@ -299,6 +353,18 @@ def test_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
     training = train.build_client_config(train.HubTrainingConfig(), backend, load_optimizer=False).to_cortex()[-1]
     training = training["training_config"]
     assert training["load_optimizer_states"] is False
+
+
+def test_a_run_can_choose_its_gpu_type_and_hears_when_it_would_queue():
+    backend = CortexConfig(base_url="http://localhost:1")
+    default = train.build_client_config(train.HubTrainingConfig(), backend)
+    chosen = train.build_client_config(train.HubTrainingConfig(hardware="b300"), backend)
+    assert chosen.cortex_job == dict(hardware="B300", sub_job_configs=default.to_cortex())
+
+    free = dict(H200=0, B300=40)
+    warning = train.queue_warning(free, train.HubTrainingConfig())
+    assert "needs 6 H200s and 0 are free. 40 B300s are free; set hardware" in warning
+    assert train.queue_warning(free, train.HubTrainingConfig(hardware="b300")) == ""
 
 
 def _catalog_job():
@@ -345,11 +411,58 @@ def test_a_catalog_job_starting_from_a_checkpoint_starts_with_a_fresh_optimizer(
 
 def test_the_cortex_job_outlasts_a_hub_queue_unless_the_connection_says_otherwise(monkeypatch):
     planned = []
-    monkeypatch.setattr(train, "plan", lambda dataset, config, backend: planned.append(backend) or _Plan())
+    monkeypatch.setattr(train, "plan", lambda dataset, config, backend, split: planned.append(backend) or _Plan())
     config = train.HubTrainingConfig(idle_timeout_minutes=90)
     train.run("org/data", config, CortexConfig(base_url="http://localhost:1"), check=True)
     train.run("org/data", config, CortexConfig(base_url="http://localhost:1", idle_timeout_seconds=600), check=True)
     assert [backend.idle_timeout_seconds for backend in planned] == [5400, 600]
+
+
+class _Tokenizer:
+    """One token per character. ``rewrites`` drops earlier assistant turns' thinking, as Qwen3's template does."""
+
+    def __init__(self, rewrites=False):
+        self.rewrites = rewrites
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=False, tokenize=False):
+        text = f"({','.join(t['function']['name'] for t in tools or [])})"
+        for index, message in enumerate(messages):
+            content = message["content"]
+            if self.rewrites and message["role"] == "assistant" and index < len(messages) - 1:
+                content = content.replace("hm ", "")
+            text += f"<{message['role'][0]}>{content}|"
+        return text + ("<a>" if add_generation_prompt else "")
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(char) for char in text]
+
+
+def _trained_text(sequence):
+    return "".join(chr(label) if label != IGNORE_INDEX else "." for label in sequence.labels)
+
+
+@pytest.mark.parametrize(
+    "rewrites, trained",
+    [(False, ["........hm ls|.......done|"]), (True, ["........hm ls|", "...................done|"])],
+)
+def test_imitation_trains_the_assistant_turns_of_solved_rollouts(tmp_path, rewrites, trained):
+    messages = [
+        dict(role="user", content="q"),
+        dict(role="assistant", content="hm ls"),
+        dict(role="tool", content=""),
+        dict(role="assistant", content="done"),
+    ]
+    for stem, task, reward in (("a", "org/a", 1.0), ("b", "org/failed", 0.0), ("c", "org/held-out", 1.0)):
+        rollout = HubRollout([], reward, {}, messages=messages, tools=[dict(function=dict(name="b"))])
+        train.save_rollout(tmp_path / "trajectories/step_0/eval", stem, task, rollout, Grade(reward, {}))
+    found = train.imitation_sequences(str(tmp_path), {"org/held-out"}, _Tokenizer(rewrites), {}, 100)
+    # Only the assistant turns are trained, each once, whether or not the template rewrites the turns before it.
+    texts = [_trained_text(sequence) for sequence in found]
+    assert [text.strip(".") for text in texts] == [text.strip(".") for text in trained]
+    assert "".join(texts).replace(".", "") == "hm ls|done|"
+    assert all(sequence.advantage == 1.0 for sequence in found)
+    with pytest.raises(ValueError, match="no solved rollout"):
+        train.imitation_sequences(str(tmp_path), {"org/held-out", "org/a"}, _Tokenizer(), {}, 100)
 
 
 class _Runner:
@@ -429,6 +542,22 @@ def test_a_run_that_stopped_before_its_first_checkpoint_starts_over(tmp_path, fa
     assert (tmp_path / "run/metrics.jsonl").read_text() == ""
     assert not list((tmp_path / "run/trajectories").iterdir())
     assert {path.name for path in (tmp_path / "run").glob("set-aside/*/*")} >= {"step_0", "step_1"}
+
+
+def test_a_new_run_imitates_before_it_evaluates_and_a_resumed_one_does_not(tmp_path, monkeypatch):
+    sizes = []
+    monkeypatch.setattr(
+        train, "train_step", lambda c, kwargs, **k: sizes.append(len(kwargs["input_ids"])) or ({"avg_loss": 0.0}, {})
+    )
+    config = train.HubTrainingConfig(max_steps=1, groups_per_batch=2, group_size=2, num_eval_tasks=1)
+    plan = types.SimpleNamespace(dataset="org/data", train_tasks=[("org/t", "")], eval_tasks=[("org/held-out", "")])
+    sequences = [_sequence(4) for _ in range(9)]
+    train.train(config, _TrainingClient(), _Runner(), 0, plan, tmp_path, ranks=2, imitation=sequences)
+    # The ninth is too few for two ranks, so it joins the last full batch.
+    assert sizes[:2] == [4, 5]
+    sizes.clear()
+    train.train(config, _TrainingClient(), _Runner(), 0, plan, tmp_path, ranks=2, imitation=sequences, done=1)
+    assert sizes == []
 
 
 def test_only_the_same_run_can_be_resumed_and_only_once_it_stopped(tmp_path):

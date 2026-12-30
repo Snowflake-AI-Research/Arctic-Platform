@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import difflib
 import json
 import logging
@@ -46,6 +47,7 @@ import uuid
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -78,7 +80,9 @@ from arctic_platform.integrations.harbor.hub import RewardNameError
 from arctic_platform.integrations.harbor.hub import dataset_tasks
 from arctic_platform.integrations.harbor.hub import preflight
 from arctic_platform.integrations.harbor.hub import save_rollout
+from arctic_platform.integrations.harbor.report import last_eval
 from arctic_platform.integrations.harbor.report import run_status
+from arctic_platform.integrations.harness.episodes import render_ids
 from arctic_platform.integrations.harness.episodes import sequence_from_chain
 from arctic_platform.integrations.harness.episodes import split_chains
 from arctic_platform.integrations.harness.generator import Grade
@@ -89,6 +93,8 @@ from arctic_platform.integrations.harness.tool_parser import find_tool_format
 logger = logging.getLogger(__name__)
 
 Task = tuple[str, str]
+# Each dataset's ``train`` and ``eval`` tasks.
+Split = dict[str, dict[str, list[Task]]]
 GradedGroup = list[tuple[HubRollout, Grade]]
 
 # Cortex returns about 18 bytes per token of a step's batch and refuses a response over 128 MiB, but only after
@@ -99,12 +105,14 @@ _RESPONSE_CAP_BYTES = 128 * 1024 * 1024
 _JOB_READY_TIMEOUT_S = 3600.0
 # Waits before rerunning a step Hub graded none of, as in an outage longer than Hub's own request retries.
 _STEP_RETRY_DELAYS_S = (60.0, 300.0)
+_HARDWARE = ("H200", "B200", "B300")
 _MODULE_NAMES = re.compile(r"[\w.]+(,[\w.]+)*")
 # The settings a resumed run may change: they don't affect what the steps behind it trained on.
 _CHANGEABLE_ON_RESUME = {
     "max_steps",
     "save_every",
     "eval_every",
+    "hardware",
     "sampling_gpus",
     "max_concurrent_rollouts",
     "idle_timeout_minutes",
@@ -130,12 +138,18 @@ class HubTrainingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Held-out evaluation: num_eval_tasks of the dataset's tasks, or every task of eval_dataset.
+    # Held-out evaluation: num_eval_tasks of each dataset's tasks, or every task of eval_dataset.
     num_eval_tasks: int = Field(0, ge=0)
     eval_dataset: str | None = None
     # Tasks left out of training and evaluation, by name. The held-out tasks are drawn before these are removed, so
     # the rest of the held-out set stays the same.
     exclude_tasks: list[str] = []
+    # Train only on the tasks the run in this directory solved some of the times it tried, but not all. A task the
+    # model always or never solves gives GRPO nothing to learn from.
+    screened_by: str | None = None
+    # Before RL, train once on the rollouts that solved their task in the run in this directory, such as a stronger
+    # model's. Rollouts of this run's held-out tasks are left out.
+    imitate: str | None = None
 
     # The Hub agent, and the Hub organization billed (default: your personal workspace).
     harbor_agent: str = "pi"
@@ -156,7 +170,10 @@ class HubTrainingConfig(BaseModel):
     lora_rank: int = Field(32, ge=0)
     lora_target_modules: str = "all-linear"
     learning_rate: float = Field(5e-5, gt=0)
-    training_gpus: int = Field(2, ge=1)
+    # The GPU type, such as "b300" (default: Cortex's, H200).
+    hardware: str | None = None
+    # 0 only for a run that just evaluates the model: max_steps=0 without start_from.
+    training_gpus: int = Field(2, ge=0)
     sampling_gpus: int = Field(4, ge=1)
     # Cortex reclaims a job after this long without a call, which is all the time Hub can queue rollouts without
     # sampling, and how long a driver killed with `kill -9` leaves its GPUs held.
@@ -199,7 +216,7 @@ class HubTrainingConfig(BaseModel):
         if self.max_tokens >= self.max_seq_len:
             raise ValueError(f"max_tokens ({self.max_tokens}) must be below max_seq_len ({self.max_seq_len})")
         response_bytes = self.groups_per_batch * self.group_size * self.max_seq_len * _RESPONSE_BYTES_PER_TOKEN
-        if response_bytes > _RESPONSE_CAP_BYTES:
+        if self.max_steps and response_bytes > _RESPONSE_CAP_BYTES:
             raise ValueError(
                 f"{self.groups_per_batch} x {self.group_size} sequences of up to {self.max_seq_len} tokens can "
                 "exceed Cortex's 128 MiB response cap; lower groups_per_batch, group_size, or max_seq_len"
@@ -208,6 +225,10 @@ class HubTrainingConfig(BaseModel):
             raise ValueError("hold out num_eval_tasks or name an eval_dataset, not both")
         if self.max_steps == 0 and not ((self.num_eval_tasks or self.eval_dataset) and self.eval_every):
             raise ValueError("max_steps=0 only evaluates the model; set num_eval_tasks or eval_dataset")
+        if self.max_steps == 0 and self.imitate:
+            raise ValueError("max_steps=0 only evaluates the model, so there is nothing to imitate for; set max_steps")
+        if self.training_gpus == 0 and (self.max_steps or self.start_from is not None):
+            raise ValueError("training_gpus=0 can only evaluate the model as it is: max_steps=0, and no start_from")
         return self
 
 
@@ -237,28 +258,54 @@ def _describe(error: dict) -> str:
 
 def default_run_dir(dataset: str) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return Path.home() / "harbor-hub-runs" / f"{dataset.replace('/', '-').replace('@', '-')}-{stamp}"
+    return Path.home() / "harbor-hub-runs" / f"{re.sub('[/@,]', '-', dataset)}-{stamp}"
 
 
 def split_tasks(tasks: list[Task], num_eval_tasks: int) -> tuple[list[Task], list[Task]]:
     """``(train, eval)``, holding out the same ``num_eval_tasks`` tasks on every run, whatever its seed."""
     shuffled = list(tasks)
     random.Random(0).shuffle(shuffled)
-    held_out, train = shuffled[:num_eval_tasks], shuffled[num_eval_tasks:]
-    if not train:
-        raise ValueError(
-            f"holding out {num_eval_tasks} eval tasks leaves none of {len(tasks)} to train on; lower num_eval_tasks"
-        )
-    return train, held_out
+    return shuffled[num_eval_tasks:], shuffled[:num_eval_tasks]
 
 
 def without(tasks: list[Task], excluded: list[str]) -> list[Task]:
     """``tasks`` but those named in ``excluded``, by ``org/name`` or ``name``."""
-    names = {name for name, _ in tasks} | {name.rsplit("/", 1)[-1] for name, _ in tasks}
-    if unknown := sorted(set(excluded) - names):
-        raise ValueError(f"exclude_tasks names tasks the dataset doesn't have: {', '.join(unknown)}")
     drop = set(excluded)
     return [(name, ref) for name, ref in tasks if name not in drop and name.rsplit("/", 1)[-1] not in drop]
+
+
+def solved_sometimes(tasks: list[Task], run_dir: str) -> list[Task]:
+    """``tasks`` the latest evaluation of the run in ``run_dir`` solved at least once and failed at least once."""
+    try:
+        _, rewards = last_eval(Path(run_dir).expanduser())
+    except ValueError as exc:
+        raise ValueError(f"screened_by: {exc}") from None
+    sometimes = {name for name, scores in rewards.items() if 0 < sum(s >= 1.0 for s in scores) < len(scores)}
+    kept = [task for task in tasks if task[0] in sometimes]
+    if not kept:
+        raise ValueError(f"screened_by: {run_dir} solved none of these {len(tasks)} tasks only some of the time")
+    return kept
+
+
+def dataset_split(dataset: str, config: HubTrainingConfig) -> Split:
+    """The ``train`` and ``eval`` tasks of each dataset in ``dataset``, a comma-separated list. A task that several
+    datasets list belongs to the first."""
+    split, seen = {}, set()
+    for name in dataset.split(","):
+        tasks = [task for task in asyncio.run(dataset_tasks(name.strip())) if task[0] not in seen]
+        seen |= {task for task, _ in tasks}
+        train_tasks, eval_tasks = split_tasks(tasks, config.num_eval_tasks)
+        split[name.strip()] = dict(train=train_tasks, eval=eval_tasks)
+    if config.eval_dataset:
+        split.setdefault(config.eval_dataset, dict(train=[], eval=[]))
+        split[config.eval_dataset]["eval"] = asyncio.run(dataset_tasks(config.eval_dataset))
+    listed = {name for part in split.values() for tasks in part.values() for name, _ in tasks}
+    if unknown := sorted(set(config.exclude_tasks) - listed - {name.rsplit("/", 1)[-1] for name in listed}):
+        raise ValueError(f"exclude_tasks names tasks the dataset doesn't have: {', '.join(unknown)}")
+    return {
+        name: {part: without(tasks, config.exclude_tasks) for part, tasks in parts.items()}
+        for name, parts in split.items()
+    }
 
 
 def batches(tasks: list[Task], size: int, seed: int) -> Iterator[list[Task]]:
@@ -298,6 +345,39 @@ def sequences_for(groups: list[GradedGroup]) -> list[TrainSequence]:
                     sequence = sequence_from_rollout(prompt, response, grade.reward - mean, loss_mask=mask)
                     # The last call's prompt and response are the whole sequence, so its routing covers every token.
                     sequences.append(replace(sequence, sample_id=chain[-1].sample_id))
+    return sequences
+
+
+def imitation_sequences(
+    run_dir: str, held_out: set[str], tokenizer: Any, template_kwargs: dict[str, Any], max_seq_len: int
+) -> list[TrainSequence]:
+    """The solved rollouts of the run in ``run_dir``, but those of ``held_out`` tasks, as sequences that train this
+    model to write what their assistant turns say.
+
+    At advantage 1 the GRPO loss has the gradient of the negative log-likelihood.
+    """
+    sequences: list[TrainSequence] = []
+    for path in sorted((Path(run_dir).expanduser() / "trajectories").glob("step_*/*/*.json")):
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["total_reward"] < 1.0 or saved["instance_id"] in held_out:
+            continue
+        rollout: list[TrainSequence] = []
+        for index, message in enumerate(saved["messages"]):
+            if message["role"] != "assistant":
+                continue
+            before, through = saved["messages"][:index], saved["messages"][: index + 1]
+            prompt = render_ids(tokenizer, before, saved.get("tools"), template_kwargs, True)
+            ids = render_ids(tokenizer, through, saved.get("tools"), template_kwargs, False)
+            if ids[: len(prompt)] != prompt or len(ids) > max_seq_len:
+                continue
+            labels = [IGNORE_INDEX] * len(prompt) + ids[len(prompt) :]
+            if rollout and prompt[: len(rollout[-1].input_ids)] == rollout[-1].input_ids:
+                earlier = rollout.pop().labels
+                labels[: len(earlier)] = earlier
+            rollout.append(TrainSequence(ids, labels, advantage=1.0))
+        sequences += rollout
+    if not sequences:
+        raise ValueError(f"imitate: {run_dir} has no solved rollout of a task that isn't held out")
     return sequences
 
 
@@ -380,7 +460,7 @@ def build_client_config(
     worker: dict[str, Any] = {"attn_implementation": "flash_attention_3", "enable_gradient_checkpointing": True}
     if not load_optimizer:
         worker["load_optimizer_states"] = False
-    return client_config(
+    built = client_config(
         backend=backend,
         model_name=config.model_name,
         max_seq_len=config.max_seq_len,
@@ -405,6 +485,20 @@ def build_client_config(
         },
         ds_worker_config=worker,
     )
+    if config.hardware is None:
+        return built
+    job = dict(hardware=config.hardware.upper(), sub_job_configs=built.to_cortex())
+    return built.model_copy(update=dict(cortex_job=job))
+
+
+def queue_warning(free: dict[str, int], config: HubTrainingConfig) -> str:
+    """What to know if fewer GPUs are ``free`` than the run needs: that it will wait, and what is free instead."""
+    needed, hardware = config.training_gpus + config.sampling_gpus, (config.hardware or "h200").upper()
+    if hardware not in free or free[hardware] >= needed:
+        return ""
+    enough = [f"{count} {name}s are free" for name, count in sorted(free.items()) if count >= needed]
+    instead = f" {' and '.join(enough)}; set hardware to use them." if enough else ""
+    return f" The job will wait for GPUs: it needs {needed} {hardware}s and {free[hardware]} are free.{instead}"
 
 
 def data_parallel_ranks(client: ArcticRLClient) -> int:
@@ -547,6 +641,7 @@ def cancel_left_behind(run_dir: Path, backend: CortexConfig) -> None:
 
 def check_cortex(backend: CortexConfig, config: HubTrainingConfig) -> str:
     """Check, without requesting GPUs, that Cortex accepts the connection and ``start_from`` fits this run."""
+    from arctic_platform.client.requests import capacity_request
     from arctic_platform.client.requests import get_job_request
     from arctic_platform.client.requests import list_checkpoints_request
     from arctic_platform.client.requests import list_jobs_request
@@ -555,8 +650,13 @@ def check_cortex(backend: CortexConfig, config: HubTrainingConfig) -> str:
     transport = CortexTransport(backend)
     try:
         transport.call(list_jobs_request("RUNNING"))
+        free = {}
+        for hardware in _HARDWARE:
+            with contextlib.suppress(aiohttp.ClientError):  # The account doesn't have this type.
+                free[hardware] = transport.call(capacity_request(hardware))["available_gpus"]
+        queue = queue_warning(free, config)
         if config.start_from is None:
-            return f"Cortex accepts the connection to {backend.database}.{backend.schema_}."
+            return f"Cortex accepts the connection to {backend.database}.{backend.schema_}.{queue}"
         start = resolve_start(config.start_from)
         try:
             job = transport.call(get_job_request(start.job))
@@ -647,16 +747,29 @@ def train(
     ranks: int = 1,
     replay: RouterReplay | None = None,
     done: int = 0,
+    imitation: list[TrainSequence] | None = None,
 ) -> dict[str, float]:
     """Evaluate, then train up to step ``max_steps``; return the last step's metrics.
 
-    ``ranks`` is how many data-parallel ranks the training job has, and ``done``
-    how many steps a resumed run has behind it.
+    ``ranks`` is how many data-parallel ranks the training job has, ``done`` how
+    many steps a resumed run has behind it, and ``imitation`` the sequences a
+    new run trains on before its first evaluation.
     """
     logged = run_dir / "metrics.jsonl"
     evaluated = done > 0 and any(json.loads(row)["step"] == done for row in logged.read_text().splitlines())
     metrics_log = MetricsLog(run_dir, plan.dataset, config)
     traj_root = run_dir / "trajectories"
+
+    def update(batch: list[TrainSequence], sample_ids: list[str] | None = None) -> tuple[dict, dict]:
+        kwargs, context = collate(batch, pad_token_id, max_seq_len=config.max_seq_len, with_rl_context=True)
+        return train_step(
+            client,
+            kwargs,
+            context=context,
+            learning_rate=config.learning_rate,
+            processing=grpo_processing(len(batch)),
+            sample_ids=sample_ids,
+        )
 
     def evaluate(step: int) -> dict[str, float]:
         if not plan.eval_tasks or not config.eval_every:
@@ -673,6 +786,16 @@ def train(
             logger.exception("Step %d: skipping eval, which Hub could not grade", step)
             return {}
         return {**rollout_metrics("eval", groups), "time/eval": time.time() - start}
+
+    if imitation and not done:
+        random.Random(config.seed).shuffle(imitation)
+        size = max(ranks, config.groups_per_batch * config.group_size)
+        # A last batch too small to give every rank a sequence joins the one before.
+        starts = [start for start in range(0, len(imitation), size) if start == 0 or len(imitation) - start >= ranks]
+        for start, end in zip(starts, [*starts[1:], len(imitation)]):
+            update(imitation[start:end])
+            logger.info("Imitated %d of %d sequences", end, len(imitation))
+        client.sync_weights()
 
     metrics = {} if evaluated else evaluate(done)
     if metrics:
@@ -692,15 +815,7 @@ def train(
         if any(sequence.advantage for sequence in sequences):
             train_start = time.time()
             for batch in minibatches(sequences, ranks):
-                kwargs, context = collate(batch, pad_token_id, max_seq_len=config.max_seq_len, with_rl_context=True)
-                fwd_bwd, optim = train_step(
-                    client,
-                    kwargs,
-                    context=context,
-                    learning_rate=config.learning_rate,
-                    processing=grpo_processing(len(batch)),
-                    sample_ids=replay.sample_ids(batch) if replay else None,
-                )
+                fwd_bwd, optim = update(batch, replay.sample_ids(batch) if replay else None)
                 metrics["train/updates"] += 1
             client.sync_weights()
             metrics.update(cortex_metrics(fwd_bwd, optim))
@@ -729,28 +844,32 @@ class Plan:
 
     dataset: str
     settings: HubSettings
+    split: Split
     train_tasks: list[Task]
     eval_tasks: list[Task]
     hub: str
     cortex: str
     tokenizer: Any
     tool_format: ToolFormat
+    imitation: list[TrainSequence] = field(default_factory=list)
 
     def summary(self, config: HubTrainingConfig) -> dict[str, Any]:
         return dict(
             dataset=self.dataset,
             train_tasks=len(self.train_tasks),
             eval_tasks=len(self.eval_tasks),
+            imitation_sequences=len(self.imitation),
             hub=self.hub,
             cortex=self.cortex,
             config=config.model_dump(mode="json"),
         )
 
 
-def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan:
+def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig, split: Split | None = None) -> Plan:
     """Check the model's chat format, the dataset, the Hub agent and secrets, and the Cortex connection.
 
-    Raises ValueError if any fails.
+    ``split`` is the tasks of a run being resumed, whose dataset may have changed since. Raises ValueError if any
+    check fails.
     """
     tokenizer = load_tokenizer(config.model_name)
     try:
@@ -767,17 +886,26 @@ def plan(dataset: str, config: HubTrainingConfig, backend: CortexConfig) -> Plan
         context_window=config.max_seq_len,
     )
     try:
-        tasks = asyncio.run(dataset_tasks(dataset))
-        if config.eval_dataset:
-            train_tasks, eval_tasks = tasks, asyncio.run(dataset_tasks(config.eval_dataset))
-        else:
-            train_tasks, eval_tasks = split_tasks(tasks, config.num_eval_tasks)
-        train_tasks, eval_tasks = without(train_tasks, config.exclude_tasks), without(eval_tasks, config.exclude_tasks)
+        split = split or dataset_split(dataset, config)
+        train_tasks = [task for part in split.values() for task in part["train"]]
+        eval_tasks = [task for part in split.values() for task in part["eval"]]
+        if config.max_steps == 0:
+            train_tasks = []
+        elif config.screened_by:
+            train_tasks = solved_sometimes(train_tasks, config.screened_by)
+        if config.max_steps and not train_tasks:
+            raise ValueError(f"no task of {dataset} is left to train on; lower num_eval_tasks or exclude fewer tasks")
         hub = asyncio.run(preflight(settings, train_tasks + eval_tasks, config.group_size))
     except HubError as exc:
         raise ValueError(str(exc)) from None
     cortex = check_cortex(backend, config)
-    return Plan(dataset, settings, train_tasks, eval_tasks, hub, cortex, tokenizer, tool_format)
+    imitation = []
+    if config.imitate:
+        held_out = {name for name, _ in eval_tasks}
+        imitation = imitation_sequences(
+            config.imitate, held_out, tokenizer, config.template_kwargs, config.max_seq_len
+        )
+    return Plan(dataset, settings, split, train_tasks, eval_tasks, hub, cortex, tokenizer, tool_format, imitation)
 
 
 def run(
@@ -791,6 +919,8 @@ def run(
     job: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Train on ``dataset``, or with ``check`` only plan the run; return a summary.
+
+    ``dataset`` may name several datasets, separated by commas, to train on all of their tasks.
 
     ``resume`` continues the run in ``run_dir`` from its last checkpoint, with
     the optimizer state, or starts it if it has none.
@@ -810,14 +940,16 @@ def run(
         backend = backend.model_copy(update={"job_comment": f"harbor hub {dataset} {config.model_name}"})
     if backend.idle_timeout_seconds is None:
         backend = backend.model_copy(update={"idle_timeout_seconds": config.idle_timeout_minutes * 60})
-    progress = Progress()
+    progress, split = Progress(), None
     if resume:
         if run_dir is None:
             raise ValueError("resume: name the directory of the run to continue")
         progress = saved_progress(run_dir.expanduser(), dataset, config)
+        if progress.checkpoint is not None:
+            split = json.loads((run_dir.expanduser() / "tasks.json").read_text(encoding="utf-8"))
     elif run_dir is not None and (run_dir.expanduser() / "config.json").exists():
         raise ValueError(f"{run_dir} already holds a run; resume it, or choose another directory")
-    the_plan = plan(dataset, config, backend)
+    the_plan = plan(dataset, config, backend, split)
     if check:
         return the_plan.summary(config)
 
@@ -834,6 +966,7 @@ def run(
         (run_dir / "config.json").write_text(
             json.dumps(dict(dataset=dataset, **config.model_dump(mode="json")), indent=2), encoding="utf-8"
         )
+        (run_dir / "tasks.json").write_text(json.dumps(the_plan.split), encoding="utf-8")
         (run_dir / "pid").write_text(str(os.getpid()), encoding="utf-8")
         logger.info(the_plan.hub)
         logger.info(the_plan.cortex)
@@ -909,10 +1042,10 @@ def _train_on_cortex(
         # The proxy samples on its own event loop, through a second client on the same job.
         sampler = AsyncArcticRLClient(client.reconnect_config())
 
-        replay = RouterReplay(client, tokenizer)
+        replay = RouterReplay(client, tokenizer) if config.training_gpus else None
 
         async def generate(prompt_ids: list[int], sampling_params: dict[str, Any], routing_key: str | None) -> dict:
-            params, sample_id = replay.tag(sampling_params)
+            params, sample_id = replay.tag(sampling_params) if replay else (sampling_params, None)
             (result,) = await sampler.generate([list(prompt_ids)], params, routing_key)
             return dict(result, sample_id=sample_id)
 
@@ -930,8 +1063,10 @@ def _train_on_cortex(
         try:
             runner.start()
             pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-            ranks = data_parallel_ranks(client)
-            return train(config, client, runner, pad_token_id, plan, run_dir, ranks, replay, progress.step)
+            ranks = data_parallel_ranks(client) if config.training_gpus else 1
+            return train(
+                config, client, runner, pad_token_id, plan, run_dir, ranks, replay, progress.step, plan.imitation
+            )
         finally:
             runner.close()
             proxy.stop()
