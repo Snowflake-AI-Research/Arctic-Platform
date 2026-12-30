@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import difflib
 import json
 import logging
@@ -102,12 +103,14 @@ _RESPONSE_CAP_BYTES = 128 * 1024 * 1024
 _JOB_READY_TIMEOUT_S = 3600.0
 # Waits before rerunning a step Hub graded none of, as in an outage longer than Hub's own request retries.
 _STEP_RETRY_DELAYS_S = (60.0, 300.0)
+_HARDWARE = ("H200", "B200", "B300")
 _MODULE_NAMES = re.compile(r"[\w.]+(,[\w.]+)*")
 # The settings a resumed run may change: they don't affect what the steps behind it trained on.
 _CHANGEABLE_ON_RESUME = {
     "max_steps",
     "save_every",
     "eval_every",
+    "hardware",
     "sampling_gpus",
     "max_concurrent_rollouts",
     "idle_timeout_minutes",
@@ -162,6 +165,8 @@ class HubTrainingConfig(BaseModel):
     lora_rank: int = Field(32, ge=0)
     lora_target_modules: str = "all-linear"
     learning_rate: float = Field(5e-5, gt=0)
+    # The GPU type, such as "b300" (default: Cortex's, H200).
+    hardware: str | None = None
     training_gpus: int = Field(2, ge=1)
     sampling_gpus: int = Field(4, ge=1)
     # Cortex reclaims a job after this long without a call, which is all the time Hub can queue rollouts without
@@ -419,7 +424,7 @@ def build_client_config(
     worker: dict[str, Any] = {"attn_implementation": "flash_attention_3", "enable_gradient_checkpointing": True}
     if not load_optimizer:
         worker["load_optimizer_states"] = False
-    return client_config(
+    built = client_config(
         backend=backend,
         model_name=config.model_name,
         max_seq_len=config.max_seq_len,
@@ -444,6 +449,20 @@ def build_client_config(
         },
         ds_worker_config=worker,
     )
+    if config.hardware is None:
+        return built
+    job = dict(hardware=config.hardware.upper(), sub_job_configs=built.to_cortex())
+    return built.model_copy(update=dict(cortex_job=job))
+
+
+def queue_warning(free: dict[str, int], config: HubTrainingConfig) -> str:
+    """What to know if fewer GPUs are ``free`` than the run needs: that it will wait, and what is free instead."""
+    needed, hardware = config.training_gpus + config.sampling_gpus, (config.hardware or "h200").upper()
+    if hardware not in free or free[hardware] >= needed:
+        return ""
+    enough = [f"{count} {name}s are free" for name, count in sorted(free.items()) if count >= needed]
+    instead = f" {' and '.join(enough)}; set hardware to use them." if enough else ""
+    return f" The job will wait for GPUs: it needs {needed} {hardware}s and {free[hardware]} are free.{instead}"
 
 
 def data_parallel_ranks(client: ArcticRLClient) -> int:
@@ -586,6 +605,7 @@ def cancel_left_behind(run_dir: Path, backend: CortexConfig) -> None:
 
 def check_cortex(backend: CortexConfig, config: HubTrainingConfig) -> str:
     """Check, without requesting GPUs, that Cortex accepts the connection and ``start_from`` fits this run."""
+    from arctic_platform.client.requests import capacity_request
     from arctic_platform.client.requests import get_job_request
     from arctic_platform.client.requests import list_checkpoints_request
     from arctic_platform.client.requests import list_jobs_request
@@ -594,8 +614,13 @@ def check_cortex(backend: CortexConfig, config: HubTrainingConfig) -> str:
     transport = CortexTransport(backend)
     try:
         transport.call(list_jobs_request("RUNNING"))
+        free = {}
+        for hardware in _HARDWARE:
+            with contextlib.suppress(aiohttp.ClientError):  # The account doesn't have this type.
+                free[hardware] = transport.call(capacity_request(hardware))["available_gpus"]
+        queue = queue_warning(free, config)
         if config.start_from is None:
-            return f"Cortex accepts the connection to {backend.database}.{backend.schema_}."
+            return f"Cortex accepts the connection to {backend.database}.{backend.schema_}.{queue}"
         start = resolve_start(config.start_from)
         try:
             job = transport.call(get_job_request(start.job))

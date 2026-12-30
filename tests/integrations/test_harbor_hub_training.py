@@ -350,6 +350,18 @@ def test_starting_from_a_checkpoint_starts_with_a_fresh_optimizer():
     assert training["load_optimizer_states"] is False
 
 
+def test_a_run_can_choose_its_gpu_type_and_hears_when_it_would_queue():
+    backend = CortexConfig(base_url="http://localhost:1")
+    default = train.build_client_config(train.HubTrainingConfig(), backend)
+    chosen = train.build_client_config(train.HubTrainingConfig(hardware="b300"), backend)
+    assert chosen.cortex_job == dict(hardware="B300", sub_job_configs=default.to_cortex())
+
+    free = dict(H200=0, B300=40)
+    warning = train.queue_warning(free, train.HubTrainingConfig())
+    assert "needs 6 H200s and 0 are free. 40 B300s are free; set hardware" in warning
+    assert train.queue_warning(free, train.HubTrainingConfig(hardware="b300")) == ""
+
+
 def _catalog_job():
     """A model catalog job: fields the client config has no setting for, and the hardware to run on."""
     training = dict(n_gpus=8, max_seq_len=65536, sp_size=8, ep_size=4, peft_config=dict(r=32))
