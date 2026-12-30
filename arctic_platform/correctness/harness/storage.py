@@ -52,8 +52,11 @@ from typing import Tuple
 
 CORRECTNESS_TMPDIR_ENV = "AP_CORRECTNESS_TMPDIR"
 CORRECTNESS_LOGDIR_ENV = "AP_CORRECTNESS_LOGDIR"
-_DATA_FAST_ROOT = Path("/data-fast")
-_DATA_FAST_TMPDIR = Path("/data-fast/tmp")
+# A CPU-only host without /data-fast, such as the Jenkins agent that runs hosted compare, can point the root
+# at local scratch. GPU hosts keep the default.
+DATA_FAST_ROOT_ENV = "AP_CORRECTNESS_DATA_FAST_ROOT"
+_DATA_FAST_ROOT = Path(os.environ.get(DATA_FAST_ROOT_ENV) or "/data-fast")
+_DATA_FAST_TMPDIR = _DATA_FAST_ROOT / "tmp"
 
 
 def correctness_environment(name: str, default: str | None = None) -> str | None:

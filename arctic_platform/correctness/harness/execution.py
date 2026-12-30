@@ -1500,6 +1500,9 @@ def parse_args(argv=None):
     )
     h.add_argument("--out", default="correctness-report-hosted")
     h.set_defaults(func=cmd_hosted, compact_output=True)
+    from .stateless import add_parsers as add_stateless_parsers
+
+    add_stateless_parsers(sub, add_connection_arguments)
     s = sub.add_parser("selftest", help="check the harness itself; no GPU and no config needed")
     s.add_argument("runner_args", nargs="*", help="extra arguments forwarded to the runner")
     s.set_defaults(func=cmd_selftest)
