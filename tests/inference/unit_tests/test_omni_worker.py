@@ -18,6 +18,7 @@ import importlib.abc
 import importlib.machinery
 import io
 import json
+import os
 import struct
 import os
 import sys
@@ -253,6 +254,22 @@ def _ready_worker(model="org/t2i-model"):
     worker = OmniWorkerClass()
     _run(worker.initialize({"model": model, "max_num_seqs": 1024, "tensor_parallel_size": 1}, None, "m0"))
     return worker
+
+
+@pytest.mark.parametrize("extra_env, expected", [(None, "NO"), ({"USE_HUB_KERNELS": "YES"}, "YES")])
+def test_the_engine_starts_without_hub_kernels_unless_the_job_asks(fake_omni, monkeypatch, extra_env, expected):
+    monkeypatch.setenv("USE_HUB_KERNELS", "")  # so that monkeypatch restores what the worker sets
+    monkeypatch.delenv("USE_HUB_KERNELS")
+    seen = []
+    build = fake_omni.__init__
+
+    def record(self, *args, **kwargs):
+        seen.append(os.environ.get("USE_HUB_KERNELS"))
+        build(self, *args, **kwargs)
+
+    monkeypatch.setattr(fake_omni, "__init__", record)
+    _run(OmniWorkerClass().initialize({"model": "org/t2i-model"}, extra_env, "m0"))
+    assert seen == [expected]
 
 
 def _decode_png(data: bytes) -> np.ndarray:
