@@ -30,7 +30,9 @@ training and serving use the checkpoint's own values.
 
 With ``loader_options.trainable_keys`` only the parameters whose name contains one of the keys train and the rest are
 frozen: ``["moe_gen", "time_embedder", "vae2llm", "llm2vae"]`` is full fine-tuning of the generation tower with the
-reasoner frozen. Without it every parameter trains, as before.
+reasoner frozen. Without it every parameter trains but the vision tower, which ``build_model`` freezes for a
+``cosmos3_omni`` model (``freeze_vision_encoder_without_dummy_forward``); a key that matches a vision-tower parameter
+is refused.
 
 The loader is selected only by name (``ModelSpec.loader="cosmos3_generator"``): a spec that does not name it builds
 exactly as before.
@@ -68,8 +70,9 @@ class Cosmos3GeneratorOptions(BaseModel):
     ``trainable_keys``: when set, only the parameters whose name contains one of these strings train; every other
     parameter is frozen (``requires_grad`` off). ``["moe_gen", "time_embedder", "vae2llm", "llm2vae"]`` trains exactly
     the generation tower, as the Cosmos3-Nano vision SFT recipe selects its trainable weights. Unset (the default),
-    every parameter of the built model trains. A key that matches no parameter is refused, and so is the option with
-    ``patches.peft``, which freezes everything but its adapters.
+    every parameter of the built model trains but the vision tower, which ``build_model`` freezes. A key that matches
+    no parameter is refused, and so is a key that matches a vision-tower parameter (that tower stays frozen) and the
+    option with ``patches.peft``, which freezes everything but its adapters.
     """
 
     model_config = ConfigDict(extra="forbid", validate_default=True)
@@ -124,12 +127,27 @@ def _validate_spec(spec: ModelSpec) -> None:
 def select_trainable(model: torch.nn.Module, trainable_keys: list[str]) -> list[str]:
     """Train only the parameters whose name contains one of ``trainable_keys``; freeze the rest.
 
-    Returns the trainable parameter names. A key that matches no parameter raises ``ValueError``.
+    Returns the trainable parameter names. A key that matches no parameter raises ``ValueError``, and so does a key
+    that matches a vision-tower parameter: ``build_model`` freezes a ``cosmos3_omni`` model's vision tower
+    (``freeze_vision_encoder_without_dummy_forward``), so such a key could not train what it names.
     """
+    from arctic_platform.model.implementations.moe.vlm import get_vision_encoder
+
     names = [name for name, _ in model.named_parameters()]
     unmatched = [key for key in trainable_keys if not any(key in name for name in names)]
     if unmatched:
         raise ValueError(f"loader_options.trainable_keys {unmatched} match no parameter of the model")
+    vision = get_vision_encoder(model)
+    vision_ids = {id(parameter) for parameter in vision.parameters()} if vision is not None else set()
+    vision_names = [name for name, parameter in model.named_parameters() if id(parameter) in vision_ids]
+    on_vision = [key for key in trainable_keys if any(key in name for name in vision_names)]
+    if on_vision:
+        example = next(name for name in vision_names if any(key in name for key in on_vision))
+        raise ValueError(
+            f"loader_options.trainable_keys {on_vision} match vision-tower parameters (e.g. {example!r}); a "
+            f"{COSMOS3_MODEL_TYPE} model's vision tower is frozen in training, so these keys cannot train it: "
+            "use keys that match no vision-tower parameter"
+        )
     trainable = []
     for name, parameter in model.named_parameters():
         keep = any(key in name for key in trainable_keys)

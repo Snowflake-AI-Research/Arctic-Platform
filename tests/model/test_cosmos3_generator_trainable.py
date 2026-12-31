@@ -29,6 +29,7 @@ from arctic_platform.generation import generation_parameters
 from arctic_platform.generation import training_to_parameter_name
 from arctic_platform.model import ModelSpec
 from arctic_platform.model import build_model
+from arctic_platform.model import get_vision_encoder
 from tests.model import cosmos3_checkpoint as ckpt
 
 LOADER = "cosmos3_generator"
@@ -108,11 +109,16 @@ def test_one_video_backward_gives_every_trainable_tensor_a_grad_and_no_frozen_on
             assert parameter.grad is None, name
 
 
-def test_without_the_option_every_parameter_trains_as_before(checkpoint):
+def test_without_the_option_every_parameter_but_the_vision_tower_trains(checkpoint):
+    # build_model freezes the vision tower of a cosmos3_omni model (freeze_vision_encoder_without_dummy_forward): a
+    # generation batch carries no media for the reasoner, so the tower gets no gradient in this job either.
     spec = _spec(checkpoint)
     assert spec.loader_options == {}
     model = build_model(spec, parallel_groups={"sp_group": None}).model
-    assert all(parameter.requires_grad for parameter in model.parameters())
+    vision = {id(parameter) for parameter in get_vision_encoder(model).parameters()}
+    assert vision
+    for name, parameter in model.named_parameters():
+        assert parameter.requires_grad == (id(parameter) not in vision), name
 
 
 def test_the_option_is_kept_in_the_spec(checkpoint):
@@ -130,6 +136,24 @@ def test_malformed_keys_are_refused(checkpoint, keys):
 def test_a_key_that_matches_no_parameter_is_refused(checkpoint):
     with pytest.raises(ValueError, match="match no parameter"):
         _build(checkpoint, loader_options={"trainable_keys": ["moe_gen", "no_such_module"]})
+
+
+@pytest.mark.parametrize("keys", [["moe_gen", "visual"], ["patch_embed"]])
+def test_a_key_that_matches_a_vision_tower_parameter_is_refused(checkpoint, keys):
+    # The vision tower stays frozen (build_model freezes a cosmos3_omni model's tower), so such a key cannot train it.
+    with pytest.raises(ValueError, match=r"match vision-tower parameters .* vision tower is frozen") as refused:
+        _build(checkpoint, loader_options={"trainable_keys": keys})
+    assert str([key for key in keys if key != "moe_gen"]) in str(refused.value)
+
+
+def test_keys_that_match_no_vision_tower_parameter_train_with_the_tower_frozen(checkpoint):
+    model = _build(checkpoint, loader_options={"trainable_keys": [*GENERATION_KEYS, "lm_head"]})
+    vision = {id(parameter) for parameter in get_vision_encoder(model).parameters()}
+    assert vision
+    trainable = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
+    tower = {training_to_parameter_name(name) for name in generation_parameters(model)}
+    assert trainable == tower | {name for name, _ in model.named_parameters() if name.startswith("lm_head")}
+    assert not any(parameter.requires_grad for parameter in get_vision_encoder(model).parameters())
 
 
 def test_the_option_with_peft_is_refused(checkpoint):

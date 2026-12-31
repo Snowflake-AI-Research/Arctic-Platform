@@ -30,6 +30,7 @@ from arctic_platform.generation import generation_parameters
 from arctic_platform.generation import names
 from arctic_platform.model import ModelSpec
 from arctic_platform.model import build_model
+from arctic_platform.model import get_vision_encoder
 from tests.model import cosmos3_checkpoint as ckpt
 
 LOADER = "cosmos3_generator"
@@ -149,10 +150,14 @@ def test_sound_and_action_weights_are_not_loaded(generator, reasoner):
 
 
 def test_the_reasoner_parameters_are_the_reasoner_path_ones(generator, reasoner):
+    # build_model freezes a cosmos3_omni model's vision tower (freeze_vision_encoder_without_dummy_forward); the
+    # reasoner path here is transformers' own model, whose tower trains. Every other parameter trains on both.
+    vision = {id(parameter) for parameter in get_vision_encoder(reasoner).parameters()}
+    assert vision
     parameters = dict(generator.named_parameters())
     for name, parameter in reasoner.named_parameters():
         assert torch.equal(parameters[name].detach(), parameter.detach()), name
-        assert parameters[name].requires_grad == parameter.requires_grad, name
+        assert parameters[name].requires_grad == (parameter.requires_grad and id(parameter) not in vision), name
 
 
 @pytest.mark.parametrize("inputs", [_text_inputs, _image_inputs], ids=["text", "image"])

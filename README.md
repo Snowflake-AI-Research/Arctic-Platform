@@ -160,7 +160,7 @@ Want another framework? Open an issue describing the integration points you need
 
 Requires Python 3.12 or later. On-prem training and sampling need Linux and
 NVIDIA GPUs with CUDA. On `main`, `[sft]` requires `torch>=2.9` and `[rl]` pins
-`vllm==0.35.0`; check `pyproject.toml` for the pins in a given release. For pip
+`vllm==0.35.0` and `vllm-omni==0.35.0rc1`; check `pyproject.toml` for the pins in a given release. For pip
 installs of `[inference]` or `[rl]`, install PyTorch first and use
 `--no-build-isolation` to build kvcached. pip installs kvcached from PyPI, which
 does not yet support vLLM 0.35; uv installs the pinned adapter commit from
@@ -170,7 +170,7 @@ does not yet support vLLM 0.35; uv installs the pinned adapter commit from
 |---|---|
 | `[cortex]` | The client only, for driving Cortex Training. Installs PyTorch but not DeepSpeed, Ray or vLLM. |
 | `[sft]` | The training engine and server, including the optional SonicMoE kernels for BF16 MoE experts |
-| `[rl]` | `[sft]` plus the Arctic Inference sampler and vLLM |
+| `[rl]` | `[sft]` plus the Arctic Inference sampler, vLLM and vLLM-Omni |
 | `[verl]`, `[trl]` | `[rl]` plus the adapter's dependencies. The framework itself is installed separately. |
 | `[tinker]`, `[prime-rl]` | `[cortex]` plus the adapter's dependencies |
 | `[harbor]` | Harbor and the Snowflake Cortex Sandboxes environment. Combine with `[cortex]`. |
