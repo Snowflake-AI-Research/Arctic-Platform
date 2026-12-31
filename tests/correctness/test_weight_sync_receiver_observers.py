@@ -30,6 +30,7 @@ import torch
 from arctic_platform.common.peft import normalize_lora_peft_config
 from arctic_platform.common.weight_checksum import tensor_l2_sq
 from arctic_platform.debug import weight_sync as evidence
+from arctic_platform.inference import lora_keys
 from arctic_platform.testing_utils import torch_assert_equal
 
 _SOURCE = Path(__file__).resolve().parents[2] / "arctic_platform/inference/server/weight_sync/receiver.py"
@@ -76,6 +77,9 @@ def receiver(request, monkeypatch):
         "time": time,
         "_tensor_l2_sq": tensor_l2_sq,
         "normalize_lora_peft_config": normalize_lora_peft_config,
+        # receiver.py imports these from inference/lora_keys.py rather than defining them.
+        "_served_lm_module_prefix": lora_keys._served_lm_module_prefix,
+        "_remap_lora_key": lora_keys._remap_lora_key,
     }
     ast.fix_missing_locations(source)
     exec(compile(source, str(_SOURCE), "exec"), namespace)

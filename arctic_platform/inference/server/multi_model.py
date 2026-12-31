@@ -12,7 +12,7 @@ except ImportError:
 
 from arctic_platform.inference.server import api
 from arctic_platform.inference.server.config import ModelConfig
-from arctic_platform.inference.server.replica_pool import ReplicaPool, ensure_ray
+from arctic_platform.inference.server.replica_pool import ReplicaPool, ensure_ray, worker_cls_for
 from arctic_platform.inference.server.worker import InferenceWorker
 
 logger = logging.getLogger("arctic_platform.inference.server")
@@ -61,8 +61,9 @@ class Driver:
     def _compute_even_share(self, engine_gpus: dict[str, int]) -> dict[str, int]:
         """Replicas per model given each engine's GPU footprint.
 
-        ``engine_gpus`` is world_size (TP * PP) per model, so a PP=2 x TP=8
-        engine consumes 16 GPUs per replica just like a flat TP=16 one.
+        ``engine_gpus`` is world_size (TP * PP, or a vLLM-Omni engine's
+        ``num_gpus``) per model, so a PP=2 x TP=8 engine consumes 16 GPUs per
+        replica just like a flat TP=16 one.
         """
         n = len(engine_gpus)
         if n == 0:
@@ -115,6 +116,10 @@ class Driver:
     # Lifecycle  (same interface as ReplicaPool)
     # ------------------------------------------------------------------
 
+    def _worker_cls_for(self, config: ModelConfig) -> Any:
+        """The worker class for ``config``: vLLM-Omni's when it asks for that engine, the driver's own otherwise."""
+        return worker_cls_for(config, self._worker_cls)
+
     async def initialize(
         self,
         config: ModelConfig,
@@ -148,7 +153,9 @@ class Driver:
             )
         elif num_replicas is None:
             engine_gpus = {mid: p.world_size for mid, p in self._pools.items()}
-            engine_gpus[model_id] = (
+            # The GPUs one replica of the new model spans, as its pool reserves them: TP * PP for vLLM,
+            # num_gpus for vLLM-Omni (ModelConfig.replica_gpus).
+            engine_gpus[model_id] = getattr(config, "replica_gpus", None) or (
                 config.tensor_parallel_size
                 * getattr(config, "pipeline_parallel_size", 1)
             )
@@ -162,7 +169,7 @@ class Driver:
 
             num_replicas = plan[model_id]
 
-        pool = ReplicaPool(worker_cls=self._worker_cls)
+        pool = ReplicaPool(worker_cls=self._worker_cls_for(config))
         actual_replicas = await pool.initialize(
             config, num_replicas=num_replicas, placement_group=placement_group
         )
