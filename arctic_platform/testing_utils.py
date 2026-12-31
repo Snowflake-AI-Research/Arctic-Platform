@@ -113,9 +113,7 @@ def require_torch_no_gpus(test_case):
 
     To run *only* the no gpu tests, assuming all test names contain no_gpu: $ pytest -sv ./tests -k "no_gpu"
     """
-    import torch
-
-    if is_torch_available() and torch.cuda.device_count() > 0:
+    if get_gpu_count() > 0:
         return unittest.skip("test requires an environment w/o GPUs")(test_case)
     else:
         return test_case
@@ -402,7 +400,7 @@ def torch_assert_safetensors_close(model_a_path, model_b_path, **kwargs):
         model_b = {key: f_b.get_tensor(key) for key in f_b.keys()}
 
     if model_a.keys() != model_b.keys():
-        assert f"keys don't match:\n{model_a.keys()}\n{model_b.keys()}"
+        raise AssertionError(f"keys don't match:\n{model_a.keys()}\n{model_b.keys()}")
 
     for key in model_a.keys():
         torch_assert_close(model_a[key], model_b[key], **kwargs)
@@ -721,8 +719,8 @@ class TestCasePlus(unittest.TestCase):
         self.teardown_tmp_dirs = []
 
         # figure out the resolved paths for repo_root, tests,  etc.
-        self._test_file_path = inspect.getfile(self.__class__)
-        path = Path(self._test_file_path).resolve()
+        path = Path(inspect.getfile(self.__class__)).resolve()
+        self._test_file_path = path
         self._test_file_dir = path.parents[0]
         # Walk up from the test file until we find the package root (has ``tests/`` plus either
         # ``arctic_platform/`` or the legacy ``arctic_training/`` layout).
