@@ -77,6 +77,7 @@ from arctic_platform.rl.utils.debug import ProfilerContext
 from arctic_platform.rl.utils.debug import pr0
 from arctic_platform.rl.utils.debug import see_memory_usage
 
+from .base_loss import REQUIRES_PADDED_ROWS
 from .base_loss import BaseLoss
 from .base_loss import resolve_loss
 from .media import check_prepacked_media
@@ -501,8 +502,10 @@ def run_pipeline(
     loss_fn_name = _require_loss_fn(processing, backward=backward)
     if loss_object is None and loss_fn_name is not None:
         loss_object = resolve_loss(loss_fn_name)
+    # An objective whose model takes padded [B, ...] rows (pi05_flow) gets the batch as sent: no pack, no unpad.
+    padded_rows = loss_object is not None and loss_object.has_capability(REQUIRES_PADDED_ROWS)
 
-    if pack:
+    if pack and not padded_rows:
         # Auto-detect already-packed input: pack_for_dss adds cu_seqlens as the
         # definitive signal that packing already happened — skip to avoid
         # double-packing. Any other case (including missing attention_mask) falls
@@ -548,7 +551,7 @@ def run_pipeline(
                 meta = {**meta, "calculate_entropy": False}
 
     # --- forward ---
-    pack_with_unpad = True  # XXX: make configurable?
+    pack_with_unpad = not padded_rows  # XXX: make configurable?
     unpadded_media_rows = False
     already_packed = "cu_seqlens" in meta
     if already_packed:
