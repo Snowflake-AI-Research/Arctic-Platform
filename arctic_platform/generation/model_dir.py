@@ -33,6 +33,10 @@ checkpoint (in the published Cosmos3 layout) and what a training job changed:
   names its generation-tower parameters) each tensor replaces the source tensor of the same Diffusers name, cast to
   the stored dtype. Every other tensor is copied unchanged.
 
+A Wan or Qwen-Image checkpoint (:mod:`arctic_platform.generation.families`) is written the same way. Its training model
+is the Diffusers transformer itself, so adapter modules and trained tensors have the source's names already and any
+linear of the transformer may be trained.
+
 The directory also holds ``provenance.json`` (not a pipeline component): which transformer tensors are trained and
 which, with every other file, are the source's.
 
@@ -66,6 +70,7 @@ from arctic_platform.generation.export import check_lora_config
 from arctic_platform.generation.export import read_lora_adapter
 from arctic_platform.generation.export import staged_output
 from arctic_platform.generation.export import write_transformer
+from arctic_platform.generation.families import pipeline_family_name
 
 MODEL_INDEX = "model_index.json"
 # What the directory records about its tensors (trained or the source's); not a pipeline component.
@@ -118,18 +123,23 @@ def pipeline_components(src_dir: str | os.PathLike) -> list[str]:
 
 
 def _adapter_targets(
-    config: Mapping, modules: Mapping[str, tuple[int, int]], shapes: Mapping[str, tuple[tuple[int, ...], str]]
+    config: Mapping,
+    modules: Mapping[str, tuple[int, int]],
+    shapes: Mapping[str, tuple[tuple[int, ...], str]],
+    *,
+    diffusers: bool = False,
 ) -> dict[str, str]:
     """The Diffusers weight each adapter module merges into, checked against the source. ``modules`` maps each
     adapter module to the ``(out, in)`` shape its ``lora_B @ lora_A`` has. The resolution is the one
     :func:`arctic_platform.generation.export.export_diffusers` (and so ``publish_policy``) uses; the served
-    transformer takes generation-tower modules only."""
+    transformer takes generation-tower modules only, or any linear of it when the training model is that transformer
+    (``diffusers``)."""
     try:
         targets = _resolve_adapter_targets(config, modules, shapes)
     except ValueError as exc:
         _fail_from_export(exc)
     for module, weight_name in targets.items():
-        if not names.is_generation_checkpoint_name(weight_name):
+        if not diffusers and not names.is_generation_checkpoint_name(weight_name):
             _fail(
                 f"adapter module {module!r} is not a generation-tower module; only generation-tower LoRA adapters "
                 "can be merged into the served transformer"
@@ -138,14 +148,21 @@ def _adapter_targets(
 
 
 def _tower_targets(
-    tower_shapes: Mapping[str, tuple[int, ...]], shapes: Mapping[str, tuple[tuple[int, ...], str]]
+    tower_shapes: Mapping[str, tuple[int, ...]],
+    shapes: Mapping[str, tuple[tuple[int, ...], str]],
+    *,
+    diffusers: bool = False,
 ) -> dict[str, str]:
-    """The Diffusers name each trained tower parameter is written under, checked against the source."""
+    """The Diffusers name each trained parameter is written under, checked against the source: a Cosmos3 tower
+    parameter's translation, or with ``diffusers`` its own name."""
     targets: dict[str, str] = {}
     seen: set[str] = set()
     for parameter, got in tower_shapes.items():
-        training = names.parameter_to_training_name(parameter)
-        checkpoint = None if training is None else names.training_to_checkpoint_name(training)
+        if diffusers:
+            checkpoint = parameter
+        else:
+            training = names.parameter_to_training_name(parameter)
+            checkpoint = None if training is None else names.training_to_checkpoint_name(training)
         if checkpoint is None:
             _fail(f"{parameter!r} is not a generation-tower parameter of the training model")
         if checkpoint not in shapes:
@@ -161,13 +178,17 @@ def _tower_targets(
 
 
 def _tower_replacements(
-    tower_tensors: Mapping[str, torch.Tensor], shapes: Mapping[str, tuple[tuple[int, ...], str]]
+    tower_tensors: Mapping[str, torch.Tensor],
+    shapes: Mapping[str, tuple[tuple[int, ...], str]],
+    *,
+    diffusers: bool = False,
 ) -> dict[str, torch.Tensor]:
     """The trained tensors keyed by their Diffusers name, checked against the source."""
     for parameter, tensor in tower_tensors.items():
         if not isinstance(tensor, torch.Tensor):
             _fail(f"{parameter!r} is not a floating-point tensor")
-    targets = _tower_targets({name: tuple(tensor.shape) for name, tensor in tower_tensors.items()}, shapes)
+    tower_shapes = {name: tuple(tensor.shape) for name, tensor in tower_tensors.items()}
+    targets = _tower_targets(tower_shapes, shapes, diffusers=diffusers)
     for parameter, tensor in tower_tensors.items():
         if not tensor.is_floating_point():
             _fail(f"{parameter!r} is not a floating-point tensor")
@@ -215,6 +236,7 @@ def check_model_dir(
     if lora_config is not None and tower_shapes is not None:
         _fail("give a LoRA adapter or tower shapes, not both")
     _, _, shapes = _source_shapes(Path(src_dir))
+    diffusers = pipeline_family_name(str(src_dir)) is not None
     if lora_config is not None:
         config = _lora_config(lora_config)
         if not adapter_modules:
@@ -225,9 +247,9 @@ def check_model_dir(
                     f"module {module!r} is in the adapter but not selected by"
                     f" target_modules={config['target_modules']!r}"
                 )
-        _adapter_targets(config, adapter_modules, shapes)
+        _adapter_targets(config, adapter_modules, shapes, diffusers=diffusers)
     elif tower_shapes is not None:
-        _tower_targets(tower_shapes, shapes)
+        _tower_targets(tower_shapes, shapes, diffusers=diffusers)
 
 
 def _check_paths(src: Path, out: Path, others: list[Path]) -> None:
@@ -258,6 +280,8 @@ def _provenance(
         )
     elif kind == "tower_tensors":
         what = f"{len(trained)} of {total} transformer tensors are the trained generation tower"
+    elif kind == "transformer_tensors":
+        what = f"{len(trained)} of {total} transformer tensors are trained"
     else:
         what = f"none of the {total} transformer tensors is trained"
     record = {
@@ -292,6 +316,7 @@ def write_model_dir(
         _fail("give adapter_dir or tower_tensors, not both")
     src, out = Path(src_dir), Path(out_dir)
     components, weight_map, shapes = _source_shapes(src)
+    diffusers = pipeline_family_name(str(src)) is not None
     _check_paths(src, out, [] if adapter_dir is None else [Path(adapter_dir)])
     transformer_dir = src / TRANSFORMER_SUBFOLDER
 
@@ -306,7 +331,7 @@ def write_model_dir(
         except ValueError as exc:
             _fail_from_export(exc)
         modules = {module: (b.shape[0], a.shape[1]) for module, (a, b) in adapter.factors.items()}
-        targets = _adapter_targets(adapter.config, modules, shapes)
+        targets = _adapter_targets(adapter.config, modules, shapes, diffusers=diffusers)
         merges = {targets[module]: factors for module, factors in adapter.factors.items()}
         scale = adapter.scale
         kind = "lora_merge"
@@ -318,8 +343,8 @@ def write_model_dir(
             "target_modules": adapter.config["target_modules"],
         }
     elif tower_tensors is not None:
-        replacements = _tower_replacements(tower_tensors, shapes)
-        kind = "tower_tensors"
+        replacements = _tower_replacements(tower_tensors, shapes, diffusers=diffusers)
+        kind = "transformer_tensors" if diffusers else "tower_tensors"
     provenance = _provenance(kind, [*merges, *replacements], len(shapes), components, lora, notes)
 
     with staged_output(out) as staging:

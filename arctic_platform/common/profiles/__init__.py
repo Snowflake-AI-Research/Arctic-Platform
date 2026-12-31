@@ -29,6 +29,7 @@ from arctic_platform.common.profiles import cosmos3_generator
 from arctic_platform.common.profiles import deepseek_v4
 from arctic_platform.common.profiles import deepseek_v41
 from arctic_platform.common.profiles import dflash2
+from arctic_platform.common.profiles import diffusers_generator
 from arctic_platform.common.profiles import generic_moe
 from arctic_platform.common.profiles import glm5_next
 from arctic_platform.common.profiles import glm_moe_dsa
@@ -52,6 +53,7 @@ _PROFILE_MODULES = (
     deepseek_v41,
     dflash2,
     pi05,
+    diffusers_generator,
     cosmos3_generator,
 )
 

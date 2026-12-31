@@ -112,6 +112,10 @@ LOADER_OPTION_FIELDS: dict[str, str | None] = {
 LOADER_FIELD_OVERRIDES: dict[str, dict[str, str | None]] = {
     "glm5_next": {"attention.sparse_mla": "ModelSpec.attn_implementation"},
     "cosmos3_generator": {"peft": "ModelSpec.patches.peft"},
+    "diffusers_generator": {
+        "checkpointing.mode": "ModelSpec.patches.gradient_checkpointing",
+        "peft": "ModelSpec.patches.peft",
+    },
     "inkling": {"peft": "ModelSpec.patches.peft", "checkpointing.targets": None},
     "inkling2": {"peft": "ModelSpec.patches.peft", "checkpointing.targets": None},
     "pi05": {"peft": "ModelSpec.patches.peft", "checkpointing.freq": "ModelSpec.patches.gradient_checkpointing"},

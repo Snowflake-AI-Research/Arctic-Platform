@@ -28,6 +28,19 @@ So the trainer's LoRA broadcast (``weight_format='lora'``, the stream ``iter_lor
 field, ``diffusion/data.py:1094``) and written as a PEFT adapter directory keyed by the pipeline's module names, which
 the Arctic Omni worker then loads with ``add_lora`` under a fresh adapter id and attaches to its generate calls.
 
+vLLM-Omni's Wan and Qwen-Image pipelines take the same stream from a ``diffusers_generator`` job
+(:data:`DIFFUSERS_PIPELINES`; the worker picks by the pipeline it runs). Those trainer names are the Diffusers
+transformer's, and the served modules differ from them only in a few container names (``to_out.0`` is ``to_out``, Wan's
+``ffn.net.0`` is ``ffn.net_0``). The served transformer fuses self-attention's ``to_q``, ``to_k`` and ``to_v`` into
+``to_qkv`` (and Qwen-Image's ``add_*_proj`` into ``add_kv_proj``); its LoRA manager binds the separate factors onto
+the fused layer by its ``packed_modules_mapping``, so they keep their names.
+
+A ``diffusers_generator`` job that trains every weight has no adapter to send: it streams its whole transformer
+(``weight_format='vllm'``), and :meth:`Cosmos3PolicySyncExtension.sync_diffusers_weights_broadcast` loads the stream in
+place with the served transformer's own ``load_weights``, the function that loaded the checkpoint, which renames and
+fuses as above. That function skips a name it does not know, so :func:`load_diffusers_weights` checks that the stream
+filled every parameter and that nothing in it was dropped.
+
 Refused, rather than loaded wrong: a tensor that is not a LoRA factor of a generation-tower linear, a module with only
 one factor or factors of the wrong shape, an adapter option vLLM's LoRA layers do not implement, a module name the
 served pipeline does not have, and a stage with more than one worker (each would write the same directory).
@@ -37,6 +50,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Iterable
 from collections.abc import Mapping
@@ -52,6 +66,7 @@ from arctic_platform.generation.names import is_generation_checkpoint_name
 # The ``worker_extension_cls`` a sampler that takes policy syncs is started with, and the method it adds.
 EXTENSION_QUALNAME = "arctic_platform.generation.sampler_sync.Cosmos3PolicySyncExtension"
 SYNC_METHOD = "sync_cosmos3_lora_broadcast"
+FULL_SYNC_METHOD = "sync_diffusers_weights_broadcast"
 
 PEFT_KEY_PREFIX = "base_model.model."
 ADAPTER_CONFIG = "adapter_config.json"
@@ -73,6 +88,15 @@ OMNI_GEN_MODULES = {
     "mlp_moe_gen.down_proj": "mlp.down_proj",
 }
 OMNI_TOWER_PREFIX = "transformer.gen_layers"
+
+# The vLLM-Omni pipeline classes that serve a diffusers_generator model -> how its Diffusers module names are spelled
+# there: the renames of each transformer's own ``load_weights`` (vllm_omni 0.34.0
+# ``diffusion/models/wan2_2/wan2_2_transformer.py:1343-1350``, ``qwen_image/qwen_image_transformer.py:194-195``).
+DIFFUSERS_PIPELINES: dict[str, tuple[tuple[str, str], ...]] = {
+    "Wan22Pipeline": ((".ffn.net.0.", ".ffn.net_0."), (".ffn.net.2.", ".ffn.net_2."), (".to_out.0.", ".to_out.")),
+    "QwenImagePipeline": ((".to_out.0.", ".to_out."),),
+}
+OMNI_TRANSFORMER_PREFIX = "transformer"
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +148,24 @@ def omni_module_name(checkpoint_weight: str) -> str:
     return f"{OMNI_TOWER_PREFIX}.{parts[1]}.{OMNI_GEN_MODULES[module]}"
 
 
+def omni_diffusers_module_name(module: str, pipeline: str) -> str:
+    """The module of vLLM-Omni's ``pipeline`` (a :data:`DIFFUSERS_PIPELINES` class name) that a Diffusers transformer
+    module is served as, e.g. ``blocks.3.ffn.net.0.proj`` -> ``transformer.blocks.3.ffn.net_0.proj``."""
+    name = f"{module}."
+    for source, served in DIFFUSERS_PIPELINES[pipeline]:
+        name = name.replace(source, served)
+    return f"{OMNI_TRANSFORMER_PREFIX}.{name[:-1]}"
+
+
+def _diffusers_lora_target(name: str) -> tuple[str, str, str]:
+    """A ``diffusers_generator`` job's LoRA tensor: its transformer module's weight and which factor it is."""
+    key = name[len(PEFT_KEY_PREFIX) :] if name.startswith(PEFT_KEY_PREFIX) else name
+    for suffix, half in _FACTOR_SUFFIXES:
+        if key.endswith(suffix):
+            return key[: -len(suffix)] + ".weight", half, "diffusers"
+    _fail(f"{name!r} is not a lora_A or lora_B weight")
+
+
 def lora_rank(lora_config: Mapping[str, Any]) -> int:
     """The rank of the adapter ``lora_config`` (the sampling job's ``peft_config``), refusing what the sampler's LoRA
     layers cannot apply as ``x @ A.T @ B.T * scale``."""
@@ -138,14 +180,16 @@ def lora_rank(lora_config: Mapping[str, Any]) -> int:
     return rank
 
 
-def pair_lora_factors(tensors: Mapping[str, torch.Tensor], rank: int) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+def pair_lora_factors(
+    tensors: Mapping[str, torch.Tensor], rank: int, *, target_of=_lora_tensor_target
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """The received tensors as ``{checkpoint weight name: (lora_A, lora_B)}``, each pair complete and of rank ``rank``.
     A stream names its modules in one spelling, as an exported adapter does: one that mixes the training model's
     names and the Diffusers transformer's is refused."""
     halves: dict[str, dict[str, torch.Tensor]] = {}
     spellings: dict[str, str] = {}
     for name, tensor in tensors.items():
-        target, half, spelling = _lora_tensor_target(name)
+        target, half, spelling = target_of(name)
         spellings.setdefault(spelling, name)
         if len(spellings) > 1:
             _fail(
@@ -172,19 +216,27 @@ def pair_lora_factors(tensors: Mapping[str, torch.Tensor], rank: int) -> dict[st
 
 
 def omni_adapter(
-    tensors: Mapping[str, torch.Tensor], lora_config: Mapping[str, Any]
+    tensors: Mapping[str, torch.Tensor], lora_config: Mapping[str, Any], *, pipeline: str | None = None
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """The trainer's LoRA stream as a PEFT adapter of the vLLM-Omni Cosmos3 pipeline: ``(tensors, adapter_config)``.
+    """The trainer's LoRA stream as a PEFT adapter of the vLLM-Omni pipeline: ``(tensors, adapter_config)``.
+    ``pipeline`` is the served class when it is one of :data:`DIFFUSERS_PIPELINES`, else the pipeline is Cosmos3's.
 
-    Tensor keys are ``base_model.model.<pipeline module>.lora_{A,B}.weight``; ``target_modules`` lists exactly those
-    modules (full names, which ``_match_target_modules`` matches by equality, ``lora/binding.py:121-128``), so the
-    manager wraps the generation-tower linears the adapter trained and no reasoner linear of the same suffix."""
+    Tensor keys are ``base_model.model.<pipeline module>.lora_{A,B}.weight``; ``target_modules`` matches exactly those
+    modules by full name, so the manager wraps the generation-tower linears the adapter trained and no reasoner linear
+    of the same suffix. It is one regex, not a list: the manager compiles a pattern per list entry per module, which
+    overflows the regex cache and takes minutes for the 840 linears of Qwen-Image."""
     rank = lora_rank(lora_config)
-    factors = pair_lora_factors(tensors, rank)
+    if pipeline in DIFFUSERS_PIPELINES:
+        factors = pair_lora_factors(tensors, rank, target_of=_diffusers_lora_target)
+    else:
+        factors = pair_lora_factors(tensors, rank)
     adapter: dict[str, torch.Tensor] = {}
     modules: list[str] = []
     for target, (lora_a, lora_b) in factors.items():
-        module = omni_module_name(target)
+        if pipeline in DIFFUSERS_PIPELINES:
+            module = omni_diffusers_module_name(target[: -len(".weight")], pipeline)
+        else:
+            module = omni_module_name(target)
         modules.append(module)
         adapter[f"{PEFT_KEY_PREFIX}{module}.lora_A.weight"] = lora_a.contiguous()
         adapter[f"{PEFT_KEY_PREFIX}{module}.lora_B.weight"] = lora_b.contiguous()
@@ -195,7 +247,7 @@ def omni_adapter(
         "use_rslora": lora_config.get("use_rslora") is True,
         "lora_dropout": 0.0,
         "bias": "none",
-        "target_modules": sorted(modules),
+        "target_modules": f"^(?:{'|'.join(re.escape(module) for module in sorted(modules))})$",
     }
     return adapter, config
 
@@ -222,10 +274,59 @@ def check_pipeline_modules(pipeline: Any, modules: Iterable[str]) -> None:
     named = getattr(pipeline, "named_modules", None)
     if not callable(named):
         return
-    present = {name for name, _ in named()}
+    present = set()
+    packed: dict[str, list[str]] = {}
+    for name, module in named():
+        present.add(name)
+        packed.update(getattr(module, "packed_modules_mapping", None) or {})
+    # A fused projection stands for the separate ones its LoRA layer takes.
+    for name in list(present):
+        parent, _, leaf = name.rpartition(".")
+        present.update(f"{parent}.{part}" for part in packed.get(leaf, ()))
     missing = sorted(set(modules) - present)
     if missing:
         _fail(f"the served pipeline has no module {missing[:5]}")
+
+
+def _fail_full(message: str) -> None:
+    raise ValueError(f"Cannot sync the trained transformer into the sampler: {message}")
+
+
+def load_diffusers_weights(pipeline: Any, weights: Iterable[tuple[str, torch.Tensor]]) -> dict[str, Any]:
+    """Load a ``diffusers_generator`` trainer's whole transformer into the one ``pipeline`` serves, in place.
+
+    ``weights`` yields every parameter by its Diffusers name; a yielded tensor is read before the next is asked for.
+    Raises when a parameter of the served transformer was not filled or a tensor was dropped. The weights are then
+    partly replaced, so the caller must not serve them."""
+    served = type(pipeline).__name__
+    if served not in DIFFUSERS_PIPELINES:
+        _fail_full(f"{served} takes LoRA syncs only (weight_format='lora')")
+    transformer = pipeline.transformer
+    names: set[str] = set()
+    elements = 0
+    l2_sq = 0.0
+
+    def received():
+        nonlocal elements, l2_sq
+        for name, tensor in weights:
+            if name in names:
+                _fail_full(f"{name!r} came twice")
+            names.add(name)
+            elements += tensor.numel()
+            l2_sq += float(tensor.detach().double().pow(2).sum().item())
+            yield name, tensor
+
+    with torch.no_grad():
+        loaded = transformer.load_weights(received())
+    parameters = dict(transformer.named_parameters())
+    missing = sorted(set(parameters) - set(loaded))
+    if missing:
+        _fail_full(f"the trainer sent no weights for {len(missing)} served parameters, e.g. {missing[:3]}")
+    # A tensor the transformer skipped, or a fused projection filled only in part, leaves the counts apart.
+    expected = sum(parameter.numel() for parameter in parameters.values())
+    if elements != expected:
+        _fail_full(f"the trainer sent {elements} values and the served transformer holds {expected}")
+    return {"num_tensors": len(names), "recv_l2_sq": l2_sq}
 
 
 def _stage_world_size(od_config: Any) -> int:
@@ -292,13 +393,15 @@ class Cosmos3PolicySyncExtension:
             recv_l2_sq += float(tensor.detach().double().pow(2).sum().item())
             tensors[name] = tensor.detach().to("cpu", copy=True)
         engine.release_staging_buffers()
-        adapter, adapter_config = omni_adapter(tensors, lora_config)
-        check_pipeline_modules(self.model_runner.pipeline, adapter_config["target_modules"])
+        served = type(self.model_runner.pipeline).__name__
+        adapter, adapter_config = omni_adapter(tensors, lora_config, pipeline=served)
+        modules = {name[len(PEFT_KEY_PREFIX) :].rpartition(".lora_")[0] for name in adapter}
+        check_pipeline_modules(self.model_runner.pipeline, modules)
         write_omni_adapter(adapter_dir, adapter, adapter_config)
         logger.info(
             "Cosmos3 policy sync: %d LoRA tensors received, adapter of %d modules written to %s",
             len(tensors),
-            len(adapter_config["target_modules"]),
+            len(modules),
             adapter_dir,
         )
         return {
@@ -307,8 +410,50 @@ class Cosmos3PolicySyncExtension:
             "world_size": world_size,
             "weight_format": "lora",
             "num_tensors": len(tensors),
-            "num_modules": len(adapter_config["target_modules"]),
+            "num_modules": len(modules),
             "adapter_path": str(adapter_dir),
             "recv_l2_sq": recv_l2_sq,
+            "elapsed_s": time.time() - start,
+        }
+
+    def sync_diffusers_weights_broadcast(
+        self,
+        master_addr: str,
+        master_port: int,
+        rank_offset: int,
+        world_size: int,
+        bucket_size: int = 256 * 1024 * 1024,
+        engine_only: bool = False,
+    ) -> dict[str, Any]:
+        """Receive the trainer's whole transformer and load it into this worker's pipeline
+        (:func:`load_diffusers_weights`)."""
+        # Everything checkable is refused before joining the broadcast.
+        stage_world = _stage_world_size(self.od_config)
+        if stage_world != 1:
+            _fail_full(f"the diffusion stage has {stage_world} workers; a sync needs one (tensor_parallel_size 1)")
+        served = type(self.model_runner.pipeline).__name__
+        if served not in DIFFUSERS_PIPELINES:
+            _fail_full(f"{served} takes LoRA syncs only (weight_format='lora')")
+        if getattr(self.od_config, "quantization_config", None) is not None:
+            _fail_full("the sampler quantizes its transformer, and the trainer sends unquantized weights")
+        if getattr(self, "lora_manager", None) is not None and self.list_loras():
+            _fail_full("the sampler serves a LoRA adapter, which would apply on top of the synced weights")
+        rank = int(rank_offset) + int(getattr(self, "rank", 0) or 0)
+        engine = self._cosmos3_broadcast_engine(master_addr, master_port, rank, world_size, bucket_size)
+        if engine_only:
+            return {"status": "engine_ready", "rank": rank, "world_size": world_size, "weight_format": "vllm"}
+        start = time.time()
+        result = load_diffusers_weights(self.model_runner.pipeline, engine.receive_weights())
+        engine.release_staging_buffers()
+        logger.info("Policy sync: %d transformer tensors loaded into %s", result["num_tensors"], served)
+        return {
+            "status": "ok",
+            "rank": rank,
+            "world_size": world_size,
+            "weight_format": "vllm",
+            **result,
+            # The service's sync contract: no per-parameter trace is kept here.
+            "loaded_destination_validation_applicable": False,
+            "loaded_destination_trace_collected": False,
             "elapsed_s": time.time() - start,
         }

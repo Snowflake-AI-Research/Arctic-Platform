@@ -236,6 +236,8 @@ def test_the_adapter_wraps_exactly_the_generation_tower_linears_and_finds_a_weig
     stored = {stored_module(key) for key in adapter}
     assert stored == wrapped, "every wrapped module finds its A/B under its full name, and no tensor is left over"
     assert len(adapter) == 2 * len(wrapped)
+    # One pattern: with a list the manager compiles a regex per entry per module, minutes for a large pipeline.
+    assert isinstance(config.pop("target_modules"), str)
     assert config == {
         "peft_type": "LORA",
         "r": 4,
@@ -243,7 +245,6 @@ def test_the_adapter_wraps_exactly_the_generation_tower_linears_and_finds_a_weig
         "use_rslora": False,
         "lora_dropout": 0.0,
         "bias": "none",
-        "target_modules": sorted(gen),
     }
 
 

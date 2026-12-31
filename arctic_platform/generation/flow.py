@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The flow-matching (rectified-flow) training step of a Cosmos3 generation tower.
+"""The flow-matching (rectified-flow) training step of a diffusion model.
 
 For an item with clean latent ``x0`` ``[C, T, H, W]``, noise ``eps`` of the same shape and noise level ``sigma``, whose
 first ``num_cond_frames`` latent frames are clean conditioning (0 for text-to-image and text-to-video, 1 for
@@ -22,13 +22,14 @@ image-to-video, 2 for video-to-video):
 - ``x_t = eps * sigma_t + x0 * (1 - sigma_t)``, computed in float32 and cast to the model's dtype (so conditioning
   frames of ``x_t`` are the clean latents);
 - the target velocity is ``eps - x0`` (float32, every frame);
-- each item's text span is its caption followed by the end-of-text token ``<|im_end|>`` and the start-of-generation
+- on Cosmos3, each item's text span is its caption followed by the end-of-text token ``<|im_end|>`` and the start-of-generation
   token ``<|vision_start|>`` (the ids the model's config names: the text config's ``eos_token_id`` and the root
   ``vision_start_token_id``; 151645 and 151652 on Cosmos3-Nano), as NVIDIA's sequence packer builds the text span of
   an item that has media; every item of the step has media, so every caption gets the two tokens, and the vision
   positions start after them;
-- the tower predicts the velocity from ``x_t`` and that text span (``generation_forward``); conditioning frames
-  predict zero and do not count;
+- the model predicts the velocity from ``x_t`` and the caption through its family's adapter
+  (:mod:`arctic_platform.generation.adapters`; on Cosmos3 ``generation_forward``); conditioning frames predict zero
+  and do not count;
 - an item's loss is the squared error summed over its noisy frames, divided by all ``C * T * H * W`` elements
   (or by the noisy elements only, with ``normalize_by_active``), with a uniform time weight;
 - each item's loss is scaled by ``image_loss_scale`` when it is an image (and that scale is set), else by
@@ -55,8 +56,8 @@ import torch
 from torch import nn
 
 from arctic_platform.common.registry import register_loss_fn
+from arctic_platform.generation.adapters import adapter_for
 from arctic_platform.generation.forward import GenerationForwardConfig
-from arctic_platform.generation.forward import generation_forward
 from arctic_platform.generation.forward import unwrap_generator
 
 LOSS_NAME = "flow_matching"
@@ -247,12 +248,13 @@ def flow_matching_step(
     noise: Sequence[torch.Tensor],
     config: FlowMatchingConfig | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Noise the items, run both towers over them packed, and score the predicted velocity.
+    """Noise the items, run the model over them, and score the predicted velocity.
 
-    ``model`` is a ``cosmos3_generator`` model (PEFT- or data-parallel-wrapped or not); ``items`` hold ``input_ids``
-    ``[N]`` (the caption ids only), ``latents`` ``[C, T, H, W]`` and ``num_cond_frames`` (and optionally ``fps``, a
-    positive frame rate); ``sigmas`` ``[B]`` and ``noise`` (shaped like each item's latents) are the caller's draws.
-    The step packs each caption as ``input_ids + [<|im_end|>, <|vision_start|>]`` (``generation_text_suffix``).
+    ``model`` is a ``cosmos3_generator`` or ``diffusers_generator`` model (PEFT- or data-parallel-wrapped or not), run
+    through its family's adapter (:mod:`arctic_platform.generation.adapters`); ``items`` hold ``input_ids`` ``[N]``
+    (the caption ids only), ``latents`` ``[C, T, H, W]`` and ``num_cond_frames`` (and optionally ``fps``, a positive
+    frame rate); ``sigmas`` ``[B]`` and ``noise`` (shaped like each item's latents) are the caller's draws. On Cosmos3
+    each caption is packed as ``input_ids + [<|im_end|>, <|vision_start|>]`` (``generation_text_suffix``).
 
     Returns ``loss`` (scalar, differentiable), ``per_item_loss`` ``[B]``, and per item ``x_t`` (model dtype),
     ``target`` (float32), ``velocity`` (model dtype) and ``velocity_mask`` (bool ``[T]``, the frames that count).
@@ -260,9 +262,10 @@ def flow_matching_step(
     config = FlowMatchingConfig.from_value(config)
     sigmas = torch.as_tensor(sigmas)
     _check_items(items, sigmas, noise)
-    base = unwrap_generator(model)
-    dtype = base.model.language_model.norm.weight.dtype
-    device = base.model.language_model.norm.weight.device
+    adapter = adapter_for(model)
+    adapter.check_items(items)
+    reference = adapter.reference_parameter(model)
+    dtype, device = reference.dtype, reference.device
     x_t, target, velocity_mask = [], [], []
     for item, eps, sigma in zip(items, noise, sigmas):
         latents = item["latents"].to(device)
@@ -270,18 +273,16 @@ def flow_matching_step(
         x_t.append(noisy)
         target.append(velocity_target)
         velocity_mask.append(torch.arange(latents.shape[1], device=device) >= item["num_cond_frames"])
-    suffix = generation_text_suffix(base)
-    packed_items = [{**item, "input_ids": pack_text_span(item["input_ids"], suffix)} for item in items]
-    output = generation_forward(model, packed_items, x_t, sigmas.to(torch.float32), config=config.forward)
+    velocity = adapter.velocity(model, items, x_t, sigmas.to(torch.float32), config=config.forward)
     loss, per_item = reduce_flow_loss(
-        output.velocity, target, velocity_mask, config=config, is_image=[item.get("is_image") for item in items]
+        velocity, target, velocity_mask, config=config, is_image=[item.get("is_image") for item in items]
     )
     return {
         "loss": loss,
         "per_item_loss": per_item,
         "x_t": x_t,
         "target": target,
-        "velocity": output.velocity,
+        "velocity": velocity,
         "velocity_mask": velocity_mask,
     }
 

@@ -87,6 +87,7 @@ EXPECTED_PROFILES = {
     "dflash2",
     "pi05",
     "cosmos3_generator",
+    "diffusers_generator",
 }
 
 SYNTHETIC_KEYS = ("lm_head.fp32", "moe.grouped_mm", "moe.comm_backend", "liger")

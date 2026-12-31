@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cosmos3 generation tower: its modules, their names, and the pieces built on them.
+"""Generation training: the Cosmos3 generation tower, and Diffusers transformers (Wan, Qwen-Image) through adapters.
 
 The names below are imported on first use, so importing this package (or one of its modules, as the loss registry
 does for ``flow_matching``) does not load the export, the policy sync or the attention kernels.
@@ -24,7 +24,9 @@ import importlib
 from typing import Any
 
 _EXPORTS = {
+    "adapter_for": "arctic_platform.generation.adapters",
     "attach_generation_tower": "arctic_platform.generation.tower",
+    "caption_ids": "arctic_platform.generation.adapters",
     "check_model_dir": "arctic_platform.generation.model_dir",
     "checkpoint_to_parameter_name": "arctic_platform.generation.names",
     "checkpoint_to_training_name": "arctic_platform.generation.names",
@@ -34,11 +36,13 @@ _EXPORTS = {
     "FlowMatchingConfig": "arctic_platform.generation.flow",
     "generation_forward": "arctic_platform.generation.forward",
     "generation_parameters": "arctic_platform.generation.tower",
+    "GenerationFamily": "arctic_platform.generation.families",
     "GenerationForwardConfig": "arctic_platform.generation.forward",
     "GenerationTowerConfig": "arctic_platform.generation.tower",
     "load_generation_tensors": "arctic_platform.generation.tower",
     "publish_policy": "arctic_platform.generation.sync",
     "reload_policy": "arctic_platform.generation.sync",
+    "resolve_family": "arctic_platform.generation.families",
     "train_noise_level": "arctic_platform.generation.schedule",
     "train_shift": "arctic_platform.generation.schedule",
     "training_to_checkpoint_name": "arctic_platform.generation.names",

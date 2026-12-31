@@ -8,36 +8,36 @@ that the loader accepts. `no` means the loader offers no way to set it, and `n/a
 rules the option out. Restrictions that depend on the platform, the parallelism or the value stay in
 each loader's own validation. The reasons follow the table.
 
-| Option | Runs in | Goal | `cosmos3_generator` | `deepseek_v4` | `deepseek_v41` | `dflash2` | `generic_moe` | `glm5_next` | `glm_moe_dsa` | `huggingface` | `inkling` | `inkling2` | `pi05` | `qwen3_5_moe` | `qwen4_exp` | `qwen4_moe` |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `attention.backend` | trainer | speed | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
-| `attention.sparse_mla` | trainer | speed | n/a | n/a | n/a | n/a | n/a | yes | yes | no | n/a | n/a | n/a | n/a | n/a | n/a |
-| `checkpointing.freq` | trainer | memory | no | yes | yes | no | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
-| `checkpointing.mode` | trainer | memory | no | yes | yes | no | yes | yes | yes | no | yes | yes | no | yes | yes | yes |
-| `checkpointing.offload` | trainer | memory | no | yes | yes | no | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
-| `checkpointing.targets` | trainer | memory | no | yes | yes | no | yes | yes | yes | no | no | no | no | yes | yes | yes |
-| `compile.fullgraph` | trainer | speed | no | no | no | no | no | no | no | yes | no | no | no | no | no | no |
-| `liger` | trainer | speed | no | no | no | no | no | no | no | yes | no | no | no | no | no | no |
-| `lm_head.cross_entropy` | trainer | memory | no | yes | yes | no | yes | yes | yes | no | yes | yes | n/a | yes | yes | yes |
-| `lm_head.fp32` | both | parity | no | yes | yes | no | yes | yes | yes | yes | yes | yes | n/a | yes | yes | yes |
-| `lm_head.token_chunk_size` | trainer | memory | no | yes | yes | no | yes | yes | yes | yes | yes | yes | n/a | yes | yes | yes |
-| `lm_head.vocab_chunk_size` | trainer | memory | no | no | no | no | no | no | no | yes | no | no | n/a | no | no | no |
-| `moe.comm_backend` | trainer | speed | n/a | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | n/a | yes | yes | yes |
-| `moe.comm_sms` | trainer | speed | n/a | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | n/a | yes | yes | yes |
-| `moe.comm_token_chunk` | trainer | speed | n/a | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | n/a | yes | yes | yes |
-| `moe.freeze_router` | trainer | parity | n/a | yes | yes | n/a | yes | yes | yes | yes | yes | yes | n/a | yes | yes | yes |
-| `moe.grouped_mm` | trainer | speed | n/a | yes | yes | n/a | yes | yes | yes | n/a | yes | yes | n/a | yes | yes | yes |
-| `moe.sonicmoe` | trainer | speed | n/a | yes | yes | n/a | yes | yes | yes | n/a | no | no | n/a | yes | yes | yes |
-| `numerics.fp32_kda` | trainer | parity | no | no | no | no | no | yes | no | no | no | no | n/a | no | no | no |
-| `numerics.fp32_parity` | trainer | parity | no | no | no | no | no | yes | no | yes | no | no | no | yes | yes | yes |
-| `numerics.fp32_residual` | trainer | parity | no | no | no | no | no | no | no | yes | no | no | no | no | no | no |
-| `numerics.fp32_routed_weighting` | trainer | parity | no | no | no | no | no | yes | no | no | no | no | n/a | no | yes | yes |
-| `numerics.optimization_dtype` | trainer | parity | yes | yes | yes | yes | yes | yes | yes | no | yes | yes | yes | yes | yes | yes |
-| `numerics.reduce_dtype` | trainer | parity | no | yes | yes | no | yes | yes | yes | no | yes | yes | no | yes | yes | yes |
-| `numerics.row_invariant_projections` | trainer | parity | no | yes | yes | no | yes | yes | no | no | no | no | no | yes | yes | yes |
-| `peft` | trainer | mode | yes | no | no | no | no | no | no | yes | yes | yes | yes | no | no | no |
-| `tiled_mlp.token_chunk_size` | trainer | memory | no | yes | yes | no | yes | yes | yes | yes | yes | no | no | yes | yes | yes |
-| `zorro_train` | trainer | mode | no | no | no | no | no | no | no | yes | no | no | no | no | no | no |
+| Option | Runs in | Goal | `cosmos3_generator` | `deepseek_v4` | `deepseek_v41` | `dflash2` | `diffusers_generator` | `generic_moe` | `glm5_next` | `glm_moe_dsa` | `huggingface` | `inkling` | `inkling2` | `pi05` | `qwen3_5_moe` | `qwen4_exp` | `qwen4_moe` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `attention.backend` | trainer | speed | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| `attention.sparse_mla` | trainer | speed | n/a | n/a | n/a | n/a | n/a | n/a | yes | yes | no | n/a | n/a | n/a | n/a | n/a | n/a |
+| `checkpointing.freq` | trainer | memory | no | yes | yes | no | no | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| `checkpointing.mode` | trainer | memory | no | yes | yes | no | yes | yes | yes | yes | no | yes | yes | no | yes | yes | yes |
+| `checkpointing.offload` | trainer | memory | no | yes | yes | no | no | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
+| `checkpointing.targets` | trainer | memory | no | yes | yes | no | no | yes | yes | yes | no | no | no | no | yes | yes | yes |
+| `compile.fullgraph` | trainer | speed | no | no | no | no | no | no | no | no | yes | no | no | no | no | no | no |
+| `liger` | trainer | speed | no | no | no | no | no | no | no | no | yes | no | no | no | no | no | no |
+| `lm_head.cross_entropy` | trainer | memory | no | yes | yes | no | n/a | yes | yes | yes | no | yes | yes | n/a | yes | yes | yes |
+| `lm_head.fp32` | both | parity | no | yes | yes | no | n/a | yes | yes | yes | yes | yes | yes | n/a | yes | yes | yes |
+| `lm_head.token_chunk_size` | trainer | memory | no | yes | yes | no | n/a | yes | yes | yes | yes | yes | yes | n/a | yes | yes | yes |
+| `lm_head.vocab_chunk_size` | trainer | memory | no | no | no | no | n/a | no | no | no | yes | no | no | n/a | no | no | no |
+| `moe.comm_backend` | trainer | speed | n/a | yes | yes | n/a | n/a | yes | yes | yes | n/a | yes | yes | n/a | yes | yes | yes |
+| `moe.comm_sms` | trainer | speed | n/a | yes | yes | n/a | n/a | yes | yes | yes | n/a | yes | yes | n/a | yes | yes | yes |
+| `moe.comm_token_chunk` | trainer | speed | n/a | yes | yes | n/a | n/a | yes | yes | yes | n/a | yes | yes | n/a | yes | yes | yes |
+| `moe.freeze_router` | trainer | parity | n/a | yes | yes | n/a | n/a | yes | yes | yes | yes | yes | yes | n/a | yes | yes | yes |
+| `moe.grouped_mm` | trainer | speed | n/a | yes | yes | n/a | n/a | yes | yes | yes | n/a | yes | yes | n/a | yes | yes | yes |
+| `moe.sonicmoe` | trainer | speed | n/a | yes | yes | n/a | n/a | yes | yes | yes | n/a | no | no | n/a | yes | yes | yes |
+| `numerics.fp32_kda` | trainer | parity | no | no | no | no | n/a | no | yes | no | no | no | no | n/a | no | no | no |
+| `numerics.fp32_parity` | trainer | parity | no | no | no | no | no | no | yes | no | yes | no | no | no | yes | yes | yes |
+| `numerics.fp32_residual` | trainer | parity | no | no | no | no | no | no | no | no | yes | no | no | no | no | no | no |
+| `numerics.fp32_routed_weighting` | trainer | parity | no | no | no | no | n/a | no | yes | no | no | no | no | n/a | no | yes | yes |
+| `numerics.optimization_dtype` | trainer | parity | yes | yes | yes | yes | yes | yes | yes | yes | no | yes | yes | yes | yes | yes | yes |
+| `numerics.reduce_dtype` | trainer | parity | no | yes | yes | no | no | yes | yes | yes | no | yes | yes | no | yes | yes | yes |
+| `numerics.row_invariant_projections` | trainer | parity | no | yes | yes | no | no | yes | yes | no | no | no | no | no | yes | yes | yes |
+| `peft` | trainer | mode | yes | no | no | no | yes | no | no | no | yes | yes | yes | yes | no | no | no |
+| `tiled_mlp.token_chunk_size` | trainer | memory | no | yes | yes | no | no | yes | yes | yes | yes | yes | no | no | yes | yes | yes |
+| `zorro_train` | trainer | mode | no | no | no | no | no | no | no | no | yes | no | no | no | no | no | no |
 
 ## Options
 
@@ -162,6 +162,35 @@ Extends `generic_moe`.
 - `numerics.reduce_dtype` (no): no equivalent option
 - `numerics.row_invariant_projections` (no): this loader does not install the projection pad
 - `peft` (no): the loader rejects `patches.peft`: the draft is trained in full
+- `tiled_mlp.token_chunk_size` (no): the loader rejects `patches.tiled_mlp`
+- `zorro_train` (no): the loader rejects `patches.zorro_train`
+
+## `diffusers_generator`
+
+11 of 28 options unsupported.
+
+- `attention.sparse_mla` (n/a): the transformers have no MLA attention
+- `checkpointing.freq` (no): the loader checkpoints every block or none
+- `checkpointing.offload` (no): the loader rejects `patches.activation_offload`
+- `checkpointing.targets` (no): the loader checkpoints whole blocks
+- `compile.fullgraph` (no): the loader rejects `patches.compile`
+- `liger` (no): the loader rejects `patches.liger`
+- `lm_head.cross_entropy` (n/a): the transformers have no language-model head
+- `lm_head.fp32` (n/a): the transformers have no language-model head
+- `lm_head.token_chunk_size` (n/a): the transformers have no language-model head
+- `lm_head.vocab_chunk_size` (n/a): the transformers have no language-model head
+- `moe.comm_backend` (n/a): the transformers have no experts
+- `moe.comm_sms` (n/a): the transformers have no experts
+- `moe.comm_token_chunk` (n/a): the transformers have no experts
+- `moe.freeze_router` (n/a): the transformers have no experts
+- `moe.grouped_mm` (n/a): the transformers have no experts
+- `moe.sonicmoe` (n/a): the transformers have no experts
+- `numerics.fp32_kda` (n/a): the transformers have no KDA layers
+- `numerics.fp32_parity` (no): this loader has no fp32_parity option
+- `numerics.fp32_residual` (no): this loader has no fp32_residual option; only huggingface has one
+- `numerics.fp32_routed_weighting` (n/a): the transformers have no routed experts
+- `numerics.reduce_dtype` (no): no equivalent option
+- `numerics.row_invariant_projections` (no): this loader does not install the projection pad
 - `tiled_mlp.token_chunk_size` (no): the loader rejects `patches.tiled_mlp`
 - `zorro_train` (no): the loader rejects `patches.zorro_train`
 

@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import hashlib
 import inspect
 import io
@@ -82,11 +83,34 @@ _MODEL_CONFIG_FIELDS = frozenset(ModelConfig.model_fields) | {"text_config_overr
 # without torch; tests/inference/unit_tests/test_omni_worker.py checks they agree.
 _POLICY_SYNC_EXTENSION = "arctic_platform.generation.sampler_sync.Cosmos3PolicySyncExtension"
 _POLICY_SYNC_METHOD = "sync_cosmos3_lora_broadcast"
+_FULL_SYNC_METHOD = "sync_diffusers_weights_broadcast"
 _SEED_LIMIT = 2**31 - 1
 # The Cosmos3 checkpoints a policy sync serves: a root config.json of this model_type, or a Diffusers model directory
 # whose model_index.json names a pipeline class with this prefix (arctic_platform.generation.model_dir writes one).
 _COSMOS3_MODEL_TYPE = "cosmos3_omni"
 _COSMOS3_PIPELINE_PREFIX = "Cosmos3"
+
+
+@dataclasses.dataclass(frozen=True)
+class _MediaDefaults:
+    """What a request that leaves them unset gets on a pipeline other than Cosmos3's."""
+
+    size: tuple[int, int]
+    num_inference_steps: int
+    num_frames: int = 1
+    # Set where guidance_scale is the pipeline's true_cfg_scale (Qwen-Image, which has no distilled guidance, so
+    # vLLM-Omni ignores a guidance_scale sent under its own name): the scale of a request that names none.
+    true_cfg_scale: float | None = None
+
+
+# The Diffusers pipelines a policy sync serves beside Cosmos3's (sampler_sync.DIFFUSERS_PIPELINES), and their published
+# generation settings (Qwen-Image's own 1328x1328 is over the default pixel cap, so it gets its Diffusers pipeline's
+# default). Wan2.2 TI2V (expand_timesteps in model_index.json) has its own.
+_DIFFUSERS_DEFAULTS = {
+    "WanPipeline": _MediaDefaults(size=(832, 480), num_inference_steps=50, num_frames=81),
+    "QwenImagePipeline": _MediaDefaults(size=(1024, 1024), num_inference_steps=50, true_cfg_scale=4.0),
+}
+_WAN_TI2V_DEFAULTS = _MediaDefaults(size=(1280, 704), num_inference_steps=50, num_frames=121)
 
 
 def _read_json(path: str) -> Any:
@@ -118,6 +142,36 @@ def _check_policy_sync_extension(model: str, extension: Any) -> None:
         f"worker_extension_cls={_POLICY_SYNC_EXTENSION!r}: set worker_extension_cls to that, or leave it unset for "
         "a local Cosmos3 checkpoint or model directory"
     )
+
+
+def _model_file(model: str, name: str) -> str | None:
+    """A file of the model, local or in the Hugging Face cache; None when there is none."""
+    path = os.path.join(model, name)
+    if os.path.isfile(path):
+        return path
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(model, name)
+    except (ImportError, ValueError):
+        return None
+    return cached if isinstance(cached, str) else None
+
+
+def _diffusers_defaults(model: str) -> _MediaDefaults | None:
+    """The request defaults of a Wan or Qwen-Image model, or None for any other (which gets Cosmos3's)."""
+    path = _model_file(model, "model_index.json")
+    index = None if path is None else _read_json(path)
+    if not isinstance(index, dict):
+        return None
+    if index.get("_class_name") == "WanPipeline" and index.get("expand_timesteps") is True:
+        return _WAN_TI2V_DEFAULTS
+    return _DIFFUSERS_DEFAULTS.get(index.get("_class_name"))
+
+
+def _takes_policy_sync(model: str) -> bool:
+    """Whether ``model`` is a local checkpoint or model directory the policy-sync extension serves."""
+    return _is_cosmos3_model(model) or (os.path.isdir(model) and _diffusers_defaults(model) is not None)
 
 
 def _is_cosmos3_model(model: str) -> bool:
@@ -322,7 +376,9 @@ def _int_list(value: Any) -> list[int] | None:
     return list(value)
 
 
-def _validate_video_params(sampling_params: dict[str, Any]) -> dict[str, Any]:
+def _validate_video_params(
+    sampling_params: dict[str, Any], default_num_frames: int = COSMOS3_T2V_DEFAULT_NUM_FRAMES
+) -> dict[str, Any]:
     """A video request's settings (attribute name -> value), or ``ValueError``."""
     unknown = sorted(set(sampling_params) - VIDEO_REQUEST_KEYS)
     if unknown:
@@ -341,7 +397,7 @@ def _validate_video_params(sampling_params: dict[str, Any]) -> dict[str, Any]:
         request["num_frames"] = frames
     else:
         # Set, not left to the engine's default params: theirs is one frame.
-        request["num_frames"] = COSMOS3_T2V_DEFAULT_NUM_FRAMES
+        request["num_frames"] = default_num_frames
     fps = sampling_params.get("fps")
     if fps is not None:
         if not _is_number(fps) or fps <= 0:
@@ -693,6 +749,8 @@ class OmniInferenceWorker:
         self._limits = OmniGenerationLimits()
         # Whether the engine was started with the Cosmos3 policy-sync worker extension (weight_format='lora' syncs).
         self._policy_sync = False
+        # Whether it can take a trainer's whole transformer (weight_format='vllm' syncs): a local Wan or Qwen-Image model.
+        self._full_sync = False
         self._worker_extension_cls: str | None = None
         # The runtime LoRA of the latest policy sync and its adapter directory, attached to every generate call.
         # Each sync loads under a fresh adapter id: add_lora skips an id the LoRA manager already holds.
@@ -706,6 +764,8 @@ class OmniInferenceWorker:
         self._tokenizer: Any = None
         self._model: str | None = None
         self._edge = False
+        # The request defaults of a Wan or Qwen-Image model; None on Cosmos3.
+        self._defaults: _MediaDefaults | None = None
         self._media_slots: asyncio.Semaphore | None = None
         self._media_slots_loop: Any = None
 
@@ -740,20 +800,27 @@ class OmniInferenceWorker:
         # engine_builder.py). The adapter a sync writes carries its own config.
         lora_peft_config = omni_kwargs.pop("lora_peft_config", None)
         if lora_peft_config or omni_kwargs.get("enable_lora"):
-            if _is_cosmos3_model(model):
-                # A local Cosmos3 checkpoint or model directory that serves a LoRA policy takes its syncs through the
+            if _takes_policy_sync(model):
+                # A local Cosmos3, Wan or Qwen-Image checkpoint or model directory that serves a LoRA policy takes its syncs through the
                 # Cosmos3 policy-sync extension, as the text engine sets its weight-sync extension by default
                 # (engine_builder.py). An explicit value is kept.
                 omni_kwargs.setdefault("worker_extension_cls", _POLICY_SYNC_EXTENSION)
             _check_policy_sync_extension(model, omni_kwargs.get("worker_extension_cls"))
+        lora_sync = omni_kwargs.get("worker_extension_cls") == _POLICY_SYNC_EXTENSION
+        takes_full_weights = os.path.isdir(model) and _diffusers_defaults(model) is not None
+        if takes_full_weights:
+            # Without a LoRA policy the same extension takes a full fine-tune's syncs.
+            omni_kwargs.setdefault("worker_extension_cls", _POLICY_SYNC_EXTENSION)
         from vllm_omni import AsyncOmni
 
         logger.info("OmniInferenceWorker: building vLLM-Omni engine for %s", model)
         self.engine = AsyncOmni(model=model, **omni_kwargs)
         self._worker_extension_cls = omni_kwargs.get("worker_extension_cls")
-        self._policy_sync = self._worker_extension_cls == _POLICY_SYNC_EXTENSION
+        self._policy_sync = lora_sync
+        self._full_sync = takes_full_weights and self._worker_extension_cls == _POLICY_SYNC_EXTENSION
         # Read once the engine has fetched the model, so a Hub model's config is in the cache.
         self._edge = _transformer_backbone(model) == COSMOS3_EDGE_BACKBONE_TYPE
+        self._defaults = _diffusers_defaults(model)
         self.state = WorkerLifecycleState.READY
 
     def _diffusion_params(self, request: dict[str, Any]) -> tuple[Any, list[Any]]:
@@ -920,7 +987,15 @@ class OmniInferenceWorker:
             raise
 
     async def _generate_video(self, prompt: Any, sampling_params: dict[str, Any]) -> dict[str, Any]:
-        request = _validate_video_params(sampling_params)
+        defaults = self._defaults
+        if defaults is None:
+            request = _validate_video_params(sampling_params)
+        else:
+            if defaults.num_frames == 1:
+                raise ValueError("this model generates images: a video request needs a text-to-video model")
+            if not isinstance(prompt, str):
+                raise ValueError("a video request to a Wan model takes a text prompt; conditioning media is Cosmos3's")
+            request = _validate_video_params(sampling_params, defaults.num_frames)
         conditioning: tuple[str, bytes] | None = None
         text_ids: list[int] | None = None
         if isinstance(prompt, str):
@@ -942,6 +1017,8 @@ class OmniInferenceWorker:
         if self.engine is None or self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"OmniInferenceWorker is not ready (state {self.state.value})")
         params, downstream = self._video_params(request)
+        if defaults is not None:
+            _set_unset(params, *defaults.size, defaults.num_inference_steps)
         _set_unset(params, None, None, COSMOS3_T2V_DEFAULT_NUM_INFERENCE_STEPS)
         if conditioning is None or self._edge:
             default_width, default_height = COSMOS3_EDGE_T2V_DEFAULT_SIZE if self._edge else COSMOS3_T2V_DEFAULT_SIZE
@@ -1033,6 +1110,8 @@ class OmniInferenceWorker:
         if self.engine is None or self.state != WorkerLifecycleState.READY:
             raise RuntimeError(f"OmniInferenceWorker is not ready (state {self.state.value})")
         params, downstream = self._diffusion_params(request)
+        if self._defaults is not None:
+            _set_unset(params, *self._defaults.size, self._defaults.num_inference_steps)
         width, height = COSMOS3_EDGE_T2I_DEFAULT_SIZE if self._edge else COSMOS3_T2I_DEFAULT_SIZE
         _set_unset(params, width, height, COSMOS3_T2I_DEFAULT_NUM_INFERENCE_STEPS)
         _check_limits(
@@ -1043,6 +1122,13 @@ class OmniInferenceWorker:
         )
         # OmniTextPrompt is a TypedDict: the engine takes the same keys as a plain dict.
         omni_prompt = {"prompt": prompt, "modalities": [IMAGE_OUTPUT_MODALITY]}
+        guidance = getattr(params, "guidance_scale", None)
+        if self._defaults is not None and self._defaults.true_cfg_scale is not None:
+            guidance = request.get("guidance_scale", self._defaults.true_cfg_scale)
+            params.true_cfg_scale = guidance
+            if guidance > 1:
+                # The pipeline guides only a request with a negative prompt; the model's published one is a space.
+                omni_prompt["negative_prompt"] = " "
         self._waiting += 1
         held = self._hold_lora(params)
         try:
@@ -1068,7 +1154,7 @@ class OmniInferenceWorker:
             "settings": {
                 "size": f"{width}x{height}" if width is not None and height is not None else None,
                 "num_inference_steps": getattr(params, "num_inference_steps", None),
-                "guidance_scale": getattr(params, "guidance_scale", None),
+                "guidance_scale": guidance,
                 "seed": params.seed,
             },
         }
@@ -1178,6 +1264,8 @@ class OmniInferenceWorker:
             started = (
                 "without the engine kwarg worker_extension_cls"
                 if self._worker_extension_cls is None
+                else "without a LoRA policy (inference_config.peft_config)"
+                if self._full_sync
                 else f"with worker_extension_cls={self._worker_extension_cls!r}"
             )
             raise RuntimeError(
@@ -1233,6 +1321,40 @@ class OmniInferenceWorker:
             lora_activated=True,
         )
         return result
+
+    async def sync_weights_broadcast(
+        self,
+        master_addr: str,
+        master_port: int,
+        rank_offset: int,
+        world_size: int,
+        bucket_size: int = 256 * 1024 * 1024,
+        engine_only: bool = False,
+        weight_format: str = "vllm",
+    ) -> dict[str, Any]:
+        """Receive a full fine-tune's whole transformer and load it in place of the one being served.
+
+        Only a local Wan or Qwen-Image model takes it. A failure part way leaves mixed weights; ``ReplicaPool`` then
+        keeps the sampler paused, as for a text engine."""
+        if self.engine is None:
+            raise RuntimeError("OmniInferenceWorker is not initialized")
+        if not self._full_sync:
+            raise RuntimeError(
+                "This vLLM-Omni sampler takes no full-weight sync: only a local Wan or Qwen-Image model started with "
+                f"worker_extension_cls={_POLICY_SYNC_EXTENSION!r} (its default) does; got "
+                f"worker_extension_cls={self._worker_extension_cls!r}. Sync a LoRA policy with weight_format='lora'"
+            )
+        if weight_format != "vllm":
+            raise ValueError(f"a vLLM-Omni sampler takes full weights as weight_format='vllm', got {weight_format!r}")
+        if self._policy_sync:
+            raise RuntimeError(
+                "This vLLM-Omni sampler serves a LoRA policy (inference_config.peft_config); sync it with "
+                "weight_format='lora', or drop peft_config to sync full weights"
+            )
+        results = await self.engine.collective_rpc(
+            _FULL_SYNC_METHOD, args=(master_addr, master_port, rank_offset, world_size, bucket_size, engine_only)
+        )
+        return self._policy_sync_result(results, "engine_ready" if engine_only else "ok")
 
     def shutdown(self) -> None:
         engine, self.engine = self.engine, None
