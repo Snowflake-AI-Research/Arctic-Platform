@@ -47,7 +47,7 @@ import socket
 import sys
 import tempfile
 import unittest
-from distutils.util import strtobool
+from configparser import ConfigParser
 from io import StringIO
 from pathlib import Path
 from typing import Iterator
@@ -72,19 +72,13 @@ def is_torch_available():
 
 
 def parse_flag_from_env(key, default=False):
+    value = os.environ.get(key)
+    if value is None:
+        return default
     try:
-        value = os.environ[key]
+        return ConfigParser.BOOLEAN_STATES[value.lower()]
     except KeyError:
-        # KEY isn't set, default to `default`.
-        _value = default
-    else:
-        # KEY is set, convert it to True or False.
-        try:
-            _value = strtobool(value)
-        except ValueError:
-            # More values are supported, but let's keep the message simple.
-            raise ValueError(f"If set, {key} must be yes or no.")
-    return _value
+        raise ValueError(f"If set, {key} must be yes or no.") from None
 
 
 def parse_int_from_env(key, default=None):
@@ -119,9 +113,7 @@ def require_torch_no_gpus(test_case):
 
     To run *only* the no gpu tests, assuming all test names contain no_gpu: $ pytest -sv ./tests -k "no_gpu"
     """
-    import torch
-
-    if is_torch_available() and torch.cuda.device_count() > 0:
+    if get_gpu_count() > 0:
         return unittest.skip("test requires an environment w/o GPUs")(test_case)
     else:
         return test_case
@@ -408,7 +400,7 @@ def torch_assert_safetensors_close(model_a_path, model_b_path, **kwargs):
         model_b = {key: f_b.get_tensor(key) for key in f_b.keys()}
 
     if model_a.keys() != model_b.keys():
-        assert f"keys don't match:\n{model_a.keys()}\n{model_b.keys()}"
+        raise AssertionError(f"keys don't match:\n{model_a.keys()}\n{model_b.keys()}")
 
     for key in model_a.keys():
         torch_assert_close(model_a[key], model_b[key], **kwargs)
@@ -727,8 +719,8 @@ class TestCasePlus(unittest.TestCase):
         self.teardown_tmp_dirs = []
 
         # figure out the resolved paths for repo_root, tests,  etc.
-        self._test_file_path = inspect.getfile(self.__class__)
-        path = Path(self._test_file_path).resolve()
+        path = Path(inspect.getfile(self.__class__)).resolve()
+        self._test_file_path = path
         self._test_file_dir = path.parents[0]
         # Walk up from the test file until we find the package root (has ``tests/`` plus either
         # ``arctic_platform/`` or the legacy ``arctic_training/`` layout).
@@ -1309,14 +1301,6 @@ async def _stream_subprocess(cmd, env=None, stdin=None, timeout=None, quiet=Fals
         env=env,
     )
 
-    # note: there is a warning for a possible deadlock when using `wait` with huge amounts of data in the pipe
-    # https://docs.python.org/3/library/asyncio-subprocess.html#asyncio.asyncio.subprocess.Process.wait
-    #
-    # If it starts hanging, will need to switch to the following code. The problem is that no data
-    # will be seen until it's done and if it hangs for example there will be no debug info.
-    # out, err = await p.communicate()
-    # return _RunOutput(p.returncode, out, err)
-
     out: list[str] = []
     err: list[str] = []
 
@@ -1326,37 +1310,46 @@ async def _stream_subprocess(cmd, env=None, stdin=None, timeout=None, quiet=Fals
         if not quiet:
             print(label, line, file=pipe)
 
-    tasks = map(
-        asyncio.create_task,
-        [
-            _read_stream(p.stdout, lambda line: tee(line, out, sys.stdout, label="stdout:")),
-            _read_stream(p.stderr, lambda line: tee(line, err, sys.stderr, label="stderr:")),
-        ],
-    )
-    # XXX: the timeout doesn't seem to make any difference here
-    await asyncio.wait(
-        tasks,
-        timeout=timeout,
-    )
-    return _RunOutput(await p.wait(), out, err)
-
-
-def execute_subprocess_async(cmd, env=None, stdin=None, timeout=180, quiet=False, echo=True) -> _RunOutput:
-    # Prefer a fresh loop: after async client / Ray tests, get_event_loop() can
-    # raise "There is no current event loop" (loop was closed, _set_called=True).
+    tasks = [
+        asyncio.create_task(_read_stream(p.stdout, lambda line: tee(line, out, sys.stdout, label="stdout:"))),
+        asyncio.create_task(_read_stream(p.stderr, lambda line: tee(line, err, sys.stderr, label="stderr:"))),
+        asyncio.create_task(p.wait()),
+    ]
     try:
-        loop = asyncio.get_event_loop()
-        if loop.is_closed():
-            raise RuntimeError("closed")
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-    result = loop.run_until_complete(
-        _stream_subprocess(cmd, env=env, stdin=stdin, timeout=timeout, quiet=quiet, echo=echo)
-    )
+        done, pending = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_EXCEPTION)
+    finally:
+        # On timeout, a reader failure or Ctrl-C, give launchers such as torchrun
+        # a chance to stop their workers. SIGTERM cleanup can take up to 30 seconds.
+        for stop in (p.terminate, p.kill):
+            if p.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    stop()
+                await asyncio.wait(tasks, timeout=35)
+
+    for task in done:
+        task.result()  # Raise a reader error before checking for a timeout.
+    if pending:
+        raise asyncio.TimeoutError(f"timed out after {timeout} secs, stderr:\n" + "\n".join(err))
+    return _RunOutput(p.returncode, out, err)
+
+
+def execute_subprocess_async(cmd, env=None, stdin=None, timeout=None, quiet=False, echo=True) -> _RunOutput:
+    """
+    Run `cmd` in a subprocess and return its return code, stdout and
+    stderr.
+
+    If it runs longer than `timeout` seconds, it gets SIGTERM, and is
+    killed if it's still running 35 seconds later. On SIGTERM torchrun
+    by default gives its workers 30 seconds to exit and then kills
+    them, so it has to be given longer than that.
+
+    On a timeout `asyncio.TimeoutError` is raised, with the stderr of
+    `cmd` in its message. With `timeout=None` there is no limit.
+    """
+    result = asyncio.run(_stream_subprocess(cmd, env=env, stdin=stdin, timeout=timeout, quiet=quiet, echo=echo))
 
     cmd_str = " ".join(cmd)
-    if result.returncode > 0:
+    if result.returncode != 0:
         stderr = "\n".join(result.stderr)
         raise RuntimeError(
             f"'{cmd_str}' failed with returncode {result.returncode}\n\n"
