@@ -28,6 +28,7 @@ import arctic_platform.integrations.trl.loss  # noqa: F401
 import arctic_platform.rl.processors  # noqa: F401
 import arctic_platform.sft.processor  # noqa: F401
 from arctic_platform.common.registry import DECLARED_SUMMED_METRICS
+from arctic_platform.common.registry import DRIVER_LOSS_FNS
 from arctic_platform.common.registry import LOSS_FNS
 from arctic_platform.common.registry import PACKED_LOSS_REDUCTION_ATTR
 from arctic_platform.common.registry import POST_PROCESSORS
@@ -71,7 +72,8 @@ class TestA1RegistryHygiene(TestCasePlus):
     def test_public_catalog_is_registered(self):
         public_losses = {name for name in LOSS_FNS if _is_public_registry_name(name) and "." not in name}
         public_posts = {name for name in POST_PROCESSORS if _is_public_registry_name(name) and "." not in name}
-        self.assertEqual(public_losses, PUBLIC_LOSS_FNS)
+        self.assertEqual(public_losses, PUBLIC_LOSS_FNS | DRIVER_LOSS_FNS)
+        self.assertFalse(PUBLIC_LOSS_FNS & DRIVER_LOSS_FNS)
         self.assertEqual(public_posts, PUBLIC_POST_PROCESSORS)
 
     def test_same_fn_reregister_is_idempotent(self):

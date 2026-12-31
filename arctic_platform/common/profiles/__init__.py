@@ -25,6 +25,7 @@ loaders.
 from __future__ import annotations
 
 from arctic_platform.common.option_registry import Registry
+from arctic_platform.common.profiles import cosmos3_generator
 from arctic_platform.common.profiles import deepseek_v4
 from arctic_platform.common.profiles import deepseek_v41
 from arctic_platform.common.profiles import dflash2
@@ -51,6 +52,7 @@ _PROFILE_MODULES = (
     deepseek_v41,
     dflash2,
     pi05,
+    cosmos3_generator,
 )
 
 
